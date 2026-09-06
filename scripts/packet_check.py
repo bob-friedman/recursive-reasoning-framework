@@ -23,6 +23,33 @@ STATIC_PATHS = {
     "arc1_fill_1": [("FILL", {})],
     "arc1_recolor_1": [("RECOLOR", {})],
     "arc1_move_1": [("RIGHT", {})],
+    "arc1_hollow_1": [("HOLLOW", {})],
+    "arc1_cover_1": [("COVER", {"color": 1})],
+    "arc1_mirror_1": [("MIRROR", {})],
+    "arc1_tile_1": [("TILE", {})],
+    "arc1_swap_1": [("SWAP", {"a": 1, "b": 4})],
+    "arc1_repeat_1": [("REPEAT", {})],
+    "arc1_mrepeat_1": [("MREPEAT", {})],
+    "arc1_crop_1": [("CROP", {})],
+    "arc1_center_1": [("CENTER", {})],
+    "arc1_rank_1": [("RANK", {"rank": 1})],
+    "arc1_rotate_1": [("ROTATE", {})],
+    "arc1_reflect_1": [("REFLECT", {})],
+    "arc1_fall_1": [("FALL", {})],
+    "arc1_upscale_1": [("UPSCALE", {})],
+    "arc1_downscale_1": [("DOWNSCALE", {})],
+    "arc1_align_1": [("ALIGN", {})],
+    "arc1_settle_1": [("SETTLE", {})],
+    "arc1_sortx_1": [("SORTX", {})],
+    "arc1_topk_1": [("TOPK", {"k": 2})],
+    "arc1_beat_1": [("BEAT", {})],
+    "arc1_trim_1": [("TRIM", {"min": 2, "max": 3})],
+    "arc1_frame_1": [("FRAME", {})],
+    "arc1_stamp_1": [("STAMP", {"dx": 3, "dy": 0})],
+    "arc1_count_1": [("COVER", {"color": 4})],
+    "arc1_rot4_1": [("COVER", {"color": 4})],
+    # 2-step composition: RIGHT once, then SWAP 1<->4 (no single action wins)
+    "arc1_chain_1": [("RIGHT", {}), ("SWAP", {"a": 1, "b": 4})],
 }
 
 # task -> winning action sequence [(action, extra_payload)]
@@ -114,7 +141,7 @@ def main() -> int:
         n_sim += 1
         print(f"ok  {tid} sim win ({len(steps)} steps) + exclusive")
     frozen = subprocess.run(
-        ["git", "diff", "--name-only", "--", "core/harness.py", "core/environment.py"],
+        ["git", "diff", "HEAD", "--name-only", "--", "core/harness.py", "core/environment.py"],
         capture_output=True, text=True, cwd=BASE,
     ).stdout.strip()
     assert not frozen, f"engine freeze violated: {frozen}"
@@ -127,7 +154,22 @@ def main() -> int:
         for a, p in acts:
             r = s.step({"action": a, **p, "predicted_outcome": "packet_check"})
         assert r[0]["is_win"], f"{tid} static win-path failed"
-        print(f"ok  {tid} static ({len(acts)} steps, exact-match)")
+        # static exclusivity: no other single action may reach the goal
+        win_action = acts[0][0] if len(acts) == 1 else None
+        for a in SIM_ACTIONS:
+            if a == win_action:
+                continue
+            s.start(tid)
+            pay = dict(SIM_PAYLOADS.get(a, {}))
+            if tid in ("arc1_count_1", "arc1_rot4_1") and a == "COVER":
+                pay = {"color": 4}
+            try:
+                r = s.step({"action": a, **pay,
+                            "predicted_outcome": "packet_check"})
+            except ValueError:
+                continue
+            assert not r[0]["is_win"], f"LEAK: {tid} static winnable by {a}"
+        print(f"ok  {tid} static ({len(acts)} steps, exact-match, exclusive)")
     print(f"ALL GREEN: {len(WIN_PATHS)} win-paths + {n_sim} sim-exclusive + "
           f"{len(INSUFFICIENCY)} insufficiency gates + {len(STATIC_PATHS)} static")
     return 0

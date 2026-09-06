@@ -5,7 +5,10 @@ Usage:
   python3 scripts/run_sample.py samples/<name>.json [--timeout 300] [--keep-results]
 
 Sample format (see samples/_example_fill.json):
-  {"rule": "fill"|"recolor"|"move",
+  {"rule": "fill"|"recolor"|"move"|"hollow"|"cover"|"mirror"|"tile"|"swap"
+          |"repeat"|"mrepeat"|"crop"|"center"|"rank"|"rotate"|"reflect"|"fall"
+          |"upscale"|"downscale"|"align"|"settle"|"sortx"|"topk"|"beat"
+          |"trim"|"frame"|"stamp"|"count"|"rot4",
    "demos": [{"input": G, "output"?: G}...],
    "test": {"input": G, "output"?: G}}
 
