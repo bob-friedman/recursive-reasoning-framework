@@ -13,7 +13,12 @@ Ground truth = the admitted op applied to the input. Demos vary size/position.
 """
 from typing import Any, Dict, List
 from core.environment import BaseEnvironment
-from core.grid_algebra import compress, find_objects, flood_fill_interior, smallest
+from core.grid_algebra import (align_tops, beat_mark, center_object, compress,
+    cover_color, crop_to_bbox, downscale_integer, erase_by_size, fall_rigid,
+    find_objects, flood_fill_interior, frame_merged_bbox, hollow_object,
+    mirror_repeat, recolor_by_rank, reflect_object, repeat_until_wall,
+    rotate_object, settle_sand, smallest, sort_row_by_area, stamp_copy,
+    swap_colors, symmetry_complete, tile_pattern, topk_keep, upscale_integer)
 from plugins.arc_grid_env import ArcGridEnv as _GridEnv
 
 MOVABLE = (1, 4)
@@ -38,7 +43,11 @@ class ArcStaticEnv(BaseEnvironment):
                 "SORTX", "TOPK", "BEAT", "STAMP", "FILL", "RECOLOR", "RESET"]
 
     # --- custom samples: samples/<task_id>.json (paste-and-run, no code) ---
-    # Format: {"rule": "fill"|"recolor"|"move", "demos": [{"input": G, "output": G?}...],
+    # Format: {"rule": "fill"|"recolor"|"move"|"hollow"|"cover"|"mirror"|"tile"|"swap"
+    #          |"repeat"|"mrepeat"|"crop"|"center"|"rank"|"rotate"|"reflect"|"fall"
+    #          |"upscale"|"downscale"|"align"|"settle"|"sortx"|"topk"|"beat"
+    #          |"trim"|"frame"|"stamp"|"count"|"rot4",
+    #          "demos": [{"input": G, "output": G?}...],
     #          "test": {"input": G, "output": G?}}. Outputs optional: omitted outputs are
     # derived from the named rule (same ground-truth fns as built-ins).
     def _load_custom(self, task_id: str):
@@ -52,8 +61,13 @@ class ArcStaticEnv(BaseEnvironment):
         except (json.JSONDecodeError, OSError) as e:
             raise ValueError(f"Cannot read samples/{task_id}.json: {e}")
         rule = str(doc.get("rule", "")).lower()
-        if rule not in ("fill", "recolor", "move"):
-            raise ValueError(f"samples/{task_id}.json: rule must be fill|recolor|move")
+        if rule not in ("fill", "recolor", "move", "hollow", "cover", "mirror",
+                        "tile", "swap", "repeat", "mrepeat", "crop", "center",
+                        "rank", "rotate", "reflect", "fall", "upscale",
+                        "downscale", "align", "settle", "sortx", "topk",
+                        "beat", "trim", "frame", "stamp", "count", "rot4"):
+            raise ValueError(
+                f"samples/{task_id}.json: rule must be fill|recolor|move|hollow|cover|mirror|tile|swap|repeat|mrepeat|crop|center|rank|rotate|reflect|fall|upscale|downscale|align|settle|sortx|topk|beat|trim|frame|stamp|count|rot4")
         demos = doc.get("demos", [])
         if not isinstance(demos, list) or not demos:
             raise ValueError(f"samples/{task_id}.json: need >=1 demo with input")
@@ -163,6 +177,568 @@ class ArcStaticEnv(BaseEnvironment):
                 [0, 0, 0, 0, 2],
             ]
             return "move", [d1, d2], test
+        if task_id == "arc1_hollow_1":
+            d1 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 0],
+                [0, 1, 1, 1, 0],
+                [0, 1, 1, 1, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 1, 0],
+                [0, 1, 1, 1, 1, 0],
+                [0, 1, 1, 1, 1, 0],
+                [0, 1, 1, 1, 1, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 1, 1, 0],
+                [0, 1, 1, 1, 1, 1, 0],
+                [0, 1, 1, 1, 1, 1, 0],
+                [0, 1, 1, 1, 1, 1, 0],
+                [0, 1, 1, 1, 1, 1, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "hollow", [d1, d2], test
+        if task_id == "arc1_cover_1":
+            d1 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 1, 0, 0],
+                [0, 1, 1, 0, 4],
+                [0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 1, 1, 0],
+                [0, 0, 0, 1, 0, 0],
+                [0, 4, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 0, 0, 0],
+                [0, 1, 0, 0, 0, 4, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "cover", [d1, d2], test
+        if task_id == "arc1_mirror_1":
+            d1 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0],
+                [0, 1, 0, 1, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0, 0],
+                [0, 0, 1, 0, 1, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 1, 0, 0],
+                [0, 1, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            return "mirror", [d1, d2], test
+        if task_id == "arc1_tile_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [1, 0, 1, 0, 0, 1, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "tile", [d1, d2], test
+        if task_id == "arc1_swap_1":
+            d1 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 1, 0, 0],
+                [0, 0, 0, 4, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 4, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0],
+                [0, 4, 0, 1, 0],
+                [0, 4, 0, 1, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            return "swap", [d1, d2], test
+        if task_id == "arc1_repeat_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0],
+                [1, 0, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "repeat", [d1, d2], test
+        if task_id == "arc1_mrepeat_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [1, 1, 0, 1, 0, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [1, 0, 1, 1, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 1, 1, 0, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "mrepeat", [d1, d2], test
+        if task_id == "arc1_crop_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 1, 0, 0],
+                [0, 0, 1, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0],
+                [0, 0, 4, 0, 0],
+                [0, 0, 4, 4, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 4, 0, 0],
+                [0, 0, 0, 4, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "crop", [d1, d2], test
+        if task_id == "arc1_center_1":
+            d1 = [
+                [1, 1, 0, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+                [0, 0, 0, 1, 1],
+                [0, 0, 0, 1, 1],
+                [0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0, 0],
+            ]
+            return "center", [d1, d2], test
+        if task_id == "arc1_rank_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 1, 0],
+                [0, 0, 0, 0, 1, 0],
+                [0, 1, 1, 0, 0, 0],
+                [0, 1, 1, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 0, 4, 0],
+                [0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 0],
+                [0, 1, 1, 1, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 4, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 1, 1, 0],
+                [0, 1, 0, 0, 1, 1, 0],
+            ]
+            return "rank", [d1, d2], test
+        if task_id == "arc1_rotate_1":
+            d1 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0],
+                [0, 1, 1, 1, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0],
+                [0, 1, 1, 1, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0],
+                [0, 0, 1, 1, 0],
+                [0, 1, 1, 0, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            return "rotate", [d1, d2], test
+        if task_id == "arc1_reflect_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0, 0],
+                [0, 0, 1, 1, 1, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 0],
+                [0, 1, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 1, 0],
+                [0, 0, 1, 1, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            return "reflect", [d1, d2], test
+        if task_id == "arc1_fall_1":
+            d1 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 1, 0, 0],
+                [0, 1, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+                [2, 2, 2, 2, 2],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0, 0],
+                [0, 0, 1, 1, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [2, 2, 2, 2, 2, 2],
+            ]
+            test = [
+                [0, 0, 0, 0, 0],
+                [0, 0, 1, 1, 0],
+                [0, 1, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+                [2, 2, 2, 2, 2],
+            ]
+            return "fall", [d1, d2], test
+        if task_id == "arc1_upscale_1":
+            d1 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 0, 1, 0],
+                [0, 0, 1, 0, 0],
+                [0, 1, 0, 1, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [1, 0, 0],
+                [0, 1, 0],
+                [0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0],
+                [0, 1, 1, 0],
+                [0, 1, 0, 0],
+                [0, 0, 0, 0],
+            ]
+            return "upscale", [d1, d2], test
+        if task_id == "arc1_downscale_1":
+            d1 = [
+                [1, 1, 0, 0, 2, 2],
+                [1, 1, 0, 0, 2, 2],
+                [0, 0, 4, 4, 0, 0],
+                [0, 0, 4, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [1, 1, 4, 4],
+                [1, 1, 4, 4],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 2, 2, 0, 0],
+                [0, 0, 2, 2, 0, 0],
+                [4, 4, 0, 0, 1, 1],
+                [4, 4, 0, 0, 1, 1],
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            return "downscale", [d1, d2], test
+        if task_id == "arc1_align_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 4, 0, 0],
+                [0, 0, 0, 0, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 0, 4, 0],
+                [0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 1, 0],
+                [0, 4, 0, 0, 0, 0],
+                [0, 4, 4, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            return "align", [d1, d2], test
+        if task_id == "arc1_settle_1":
+            d1 = [
+                [0, 1, 0, 4, 0],
+                [1, 0, 0, 0, 0],
+                [0, 0, 1, 0, 4],
+                [0, 0, 0, 0, 0],
+                [2, 2, 2, 2, 2],
+            ]
+            d2 = [
+                [0, 0, 1, 0, 0, 0],
+                [1, 0, 0, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [2, 2, 2, 2, 2, 2],
+            ]
+            test = [
+                [0, 0, 0, 1, 0, 0],
+                [0, 4, 0, 0, 0, 0],
+                [0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0, 0],
+                [2, 2, 2, 2, 2, 2],
+            ]
+            return "settle", [d1, d2], test
+        if task_id == "arc1_sortx_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 1, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 4, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 4, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 4, 4, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "sortx", [d1, d2], test
+        if task_id == "arc1_topk_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 4, 0, 0],
+                [0, 0, 1, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 1, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 1, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 4, 4, 0, 0, 0, 0],
+                [0, 0, 0, 0, 1, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 1, 0, 0, 0],
+                [0, 0, 4, 4, 4, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 1, 1, 0, 0],
+            ]
+            return "topk", [d1, d2], test
+        if task_id == "arc1_beat_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0, 1, 2],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 0, 0, 0, 0],
+                [1, 0, 1, 0, 0, 2, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 1, 1, 0, 0, 0],
+                [1, 0, 1, 0, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "beat", [d1, d2], test
+        if task_id == "arc1_trim_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0],
+                [0, 0, 0, 1, 1, 0],
+                [0, 1, 1, 0, 0, 0],
+                [0, 1, 1, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 4, 0],
+                [0, 0, 0, 1, 1, 0, 0],
+                [0, 1, 1, 0, 0, 0, 0],
+                [0, 1, 1, 0, 0, 0, 0],
+            ]
+            return "trim", [d1, d2], test
+        if task_id == "arc1_frame_1":
+            d1 = [
+                [0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0],
+                [0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0, 0],
+                [0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 1, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "frame", [d1, d2], test
+        if task_id == "arc1_stamp_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0, 0, 0],
+                [0, 1, 1, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 1, 0, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0, 0, 0, 0, 0],
+            ]
+            return "stamp", [d1, d2], test
+        if task_id == "arc1_count_1":
+            d1 = [
+                [0, 0, 0, 0, 0, 0, 1],
+                [1, 1, 4, 4, 4, 4, 4],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 4, 4, 4, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 4, 4, 4, 4, 0, 0],
+                [0, 1, 0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "count", [d1, d2], test
+        if task_id == "arc1_rot4_1":
+            d1 = [
+                [4, 0, 1, 0, 0],
+                [0, 0, 1, 0, 0],
+                [1, 1, 1, 1, 1],
+                [0, 0, 1, 0, 0],
+                [0, 0, 1, 0, 0],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0],
+                [0, 4, 0, 1, 0, 0],
+                [0, 0, 0, 1, 0, 0],
+                [0, 1, 1, 1, 1, 0],
+                [0, 0, 0, 1, 0, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 1, 1, 1, 0, 0],
+                [0, 0, 0, 1, 0, 0, 0],
+                [0, 0, 1, 1, 1, 0, 4],
+                [0, 0, 0, 0, 0, 0, 0],
+            ]
+            return "rot4", [d1, d2], test
+        if task_id == "arc1_chain_1":
+            # 2-step composition: RIGHT (slide color-1) then SWAP 1<->4.
+            # No single action reaches the goal (sweep-verified).
+            d1 = [
+                [0, 0, 0, 0, 0, 2],
+                [0, 1, 1, 4, 0, 2],
+                [0, 1, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 2],
+            ]
+            d2 = [
+                [0, 0, 0, 0, 0, 0, 2],
+                [0, 1, 0, 4, 4, 0, 2],
+                [0, 1, 1, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 2],
+            ]
+            test = [
+                [0, 0, 0, 0, 0, 0, 2],
+                [0, 1, 1, 4, 0, 0, 2],
+                [0, 1, 0, 0, 0, 0, 2],
+                [0, 0, 0, 0, 0, 0, 2],
+            ]
+            return "chain_right_swap", [d1, d2], test
         raise ValueError(f"Unknown static task '{task_id}'")
 
     def _rule_apply(self, rule: str, grid):
@@ -179,6 +755,88 @@ class ArcStaticEnv(BaseEnvironment):
                     break
                 g = nxt
             return g
+        if rule == "hollow":
+            out, _ = hollow_object(grid, color=1)
+            return out
+        if rule == "cover":
+            out, _ = cover_color(grid, color=1)
+            return out
+        if rule == "mirror":
+            out, _ = symmetry_complete(grid, axis="vertical", color=1)
+            return out
+        if rule == "tile":
+            out, _ = tile_pattern(grid, color=1)
+            return out
+        if rule == "swap":
+            return swap_colors(grid, color_a=1, color_b=4)
+        if rule == "repeat":
+            out, _ = repeat_until_wall(grid, color=1)
+            return out
+        if rule == "mrepeat":
+            out, _ = mirror_repeat(grid, color=1)
+            return out
+        if rule == "crop":
+            out, _ = crop_to_bbox(grid)
+            return out
+        if rule == "center":
+            out, _ = center_object(grid, color=1)
+            return out
+        if rule == "rank":
+            out, _ = recolor_by_rank(grid, rank=1)
+            return out
+        if rule == "rotate":
+            out, _ = rotate_object(grid, color=1)
+            return out
+        if rule == "reflect":
+            out, _ = reflect_object(grid, color=1)
+            return out
+        if rule == "fall":
+            out, _ = fall_rigid(grid, color=1)
+            return out
+        if rule == "upscale":
+            out = upscale_integer(grid)
+            if out is None:
+                raise ValueError("upscale exceeds bounds")
+            return out
+        if rule == "downscale":
+            out = downscale_integer(grid)
+            if out is None:
+                raise ValueError("downscale needs even dims")
+            return out
+        if rule == "align":
+            out, _ = align_tops(grid)
+            return out
+        if rule == "settle":
+            out, _ = settle_sand(grid)
+            return out
+        if rule == "sortx":
+            out, _ = sort_row_by_area(grid)
+            return out
+        if rule == "topk":
+            out, _ = topk_keep(grid, k=2)
+            return out
+        if rule == "beat":
+            out, _ = beat_mark(grid, color=1)
+            return out
+        if rule == "trim":
+            out, _ = erase_by_size(grid, min_area=2, max_area=3)
+            return out
+        if rule == "frame":
+            out, _ = frame_merged_bbox(grid)
+            return out
+        if rule == "stamp":
+            out, _ = stamp_copy(grid, dx=3, dy=0, color=1)
+            return out
+        if rule == "count":
+            out, _ = cover_color(grid, color=4)
+            return out
+        if rule == "rot4":
+            out, _ = cover_color(grid, color=4)
+            return out
+        if rule == "chain_right_swap":
+            # 2-step composition: slide color-1 RIGHT once, then swap 1<->4
+            g = self._tmp._slide([row[:] for row in grid], "RIGHT", color=1)
+            return swap_colors(g, color_a=1, color_b=4)
         raise ValueError(rule)
 
     def _recolor_smallest(self, grid, to_color=3):
