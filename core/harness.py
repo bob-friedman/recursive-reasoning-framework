@@ -479,7 +479,7 @@ def bootstrap_from(source: str) -> Dict[str, Any]:
     return summary
 
 
-def run_task_agent(session: TaskSession, port: int, timeout: int) -> float:
+def run_task_agent(session: TaskSession, port: int, timeout: int, model: Optional[str] = None, variant: Optional[str] = None) -> float:
     global_memory_path = MEMORY_DIR / "global_memory.json"
     initial_memory = atomic_read_json(global_memory_path, default=None, validate_schema=MEMORY_SCHEMA)
     if initial_memory is None:
@@ -543,8 +543,14 @@ def run_task_agent(session: TaskSession, port: int, timeout: int) -> float:
     print(f"Spawning opencode agent for {session.task_id}...")
     start_time, proc = time.time(), None
     try:
+        cmd = ["opencode", "run"]
+        if model:
+            cmd += ["-m", model]
+        if variant:
+            cmd += ["--variant", variant]
+        cmd += [prompt]
         proc = subprocess.Popen(
-            ["opencode", "run", prompt], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=create_safe_env(), start_new_session=True,
         )
         try:
@@ -646,6 +652,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=300, help="Agent timeout per task in seconds")
     parser.add_argument("--port", type=int, default=None, help="Force specific server port")
     parser.add_argument("--bootstrap-from", default=None, help="Import memory/skills from prior run dir (contains global_memory.json and/or skills.json) or a single JSON file")
+    parser.add_argument("--model", default=None, help="Model for opencode run, e.g. openrouter/nvidia/nemotron-3-ultra-550b-a55b:free (default: opencode default)")
+    parser.add_argument("--variant", default=None, help="Model variant for reasoning effort, e.g. high, max, minimal (default: none)")
     parser.add_argument("--list-envs", action="store_true", help="List available plugins and exit")
     args = parser.parse_args()
 
@@ -700,7 +708,7 @@ def main():
 
         print(f"Background server listening on port {port}")
         try:
-            duration = run_task_agent(session, port, args.timeout)
+            duration = run_task_agent(session, port, args.timeout, model=args.model, variant=args.variant)
             results.append({
                 "task_id": task_id, "solved": session.is_win, "actions_taken": session.step_count,
                 "duration_sec": round(duration, 2),
