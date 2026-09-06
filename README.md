@@ -87,8 +87,11 @@ To test abstraction capability within highly constrained limits, an interactive 
 
 To confirm that the logic acquired in the interactive environment was not overfit to the training harness, the agent was evaluated on standard, static ARC tasks using an exact-match adapter (`plugins/arc_static_env.py`).
 
-* **Zero-Shot Generalization:** The agent was tested on novel grids with unfamiliar dimensions and object placements. Relying entirely on the 34-operation Domain-Specific Language (DSL) learned during interactive training, the agent achieved a 40/40 success rate across all evaluated runs (37 solved step-by-step and 3 solved in a single pass). Crucially, this transfer was achieved zero-shot, requiring no weight updates or adjustments to the underlying physics.
-* **Rigorous Validation Protocol:** To guarantee accurate results, the framework follows a strict rule: it only executes tasks it can mathematically score. While the AI agent is capable of using all 34 operational tools, the automated grader is currently only programmed to evaluate three of them (**fill**, **recolor**, and **move**). If a puzzle requires any of the remaining 31 tools (such as gravity or symmetry), the framework rejects the task rather than running an unverified test. This uncompromising approach ensures every reported success is genuine. The system rejects non-rectangular grid shapes, denies partial matches, and dismisses tasks it cannot verify.
+* **Zero-Shot Generalization:** The agent was initially tested on novel grids with unfamiliar dimensions and object placements. Relying entirely on the 34-operation Domain-Specific Language (DSL) learned during interactive training, the agent achieved a 40/40 success rate across all evaluated runs (37 solved step-by-step and 3 solved in a single pass). Crucially, this transfer was achieved zero-shot, requiring no weight updates or adjustments to the underlying physics.
+* **Rigorous Validation Protocol:** To guarantee accurate results, the framework follows a strict rule: it only executes tasks it can mathematically score. While the AI agent is capable of using all 34 operational tools, the automated grader is programmed to evaluate 28 of them (e.g., **fill**, **recolor**, and **move**). The system rejects non-rectangular grid shapes, denies partial matches, and dismisses tasks it cannot verify.
+* **External Validation on an ARC-1 Task:** Scanning all 400 official ARC-AGI-1 training tasks showed that only three could be solved with a single operation. The agent successfully solved one of these (`c59eb873`, an unauthored 5x5 to 10x10 upscale) in one step with a precise prediction (`samples/arc_real_upscale.json`). This marks a zero-shot win on an unseen task without writing any new rules.
+
+* **The Multi-Step Boundary:** The framework isolates single operations well, but combining them is currently a hurdle. For example, the two-step puzzle `arc1_chain_1` (slide right, then swap colors) passes the initial check but fails during live testing. A non-frontier AI agent tries single moves but fails to chain them together for a path to a solution.
 
 ---
 
@@ -126,7 +129,6 @@ python3 -m core.harness --env eleusis_env --tasks eleusis_1 eleusis_2
 python3 -m core.harness --env arc_static_env --tasks arc1_fill_1 arc1_recolor_1 arc1_move_1
 
 # Run a custom ARC-1 static sample with human-readable console output:
-# Valid rules currently wired for static verification: "fill", "recolor", "move"
 python3 scripts/run_sample.py samples/my_puzzle.json
 ```
 
@@ -289,7 +291,7 @@ Just as a 2D grid matrix captures discrete binary relations (e.g., adjacency, co
 
 * Friedman, R. 2025. *Teaching Computers to Think Like Us: Cracking the Code of Visual Puzzles.* Preprints 2025, 2025051677. https://doi.org/10.20944/preprints202505.1677.v1
 
-* Friedman, R. 2026. *Recursive Reasoning Framework* (v1.6). Zenodo. https://doi.org/10.5281/zenodo.22214012
+* Friedman, R. 2026. *Recursive Reasoning Framework* (v1.7). Zenodo. https://doi.org/10.5281/zenodo.22214012
 
 ### Acknowledgments
 
