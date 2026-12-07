@@ -42,9 +42,23 @@ load_dotenv(dotenv_path=secrets_path)
 # Directories
 LOG_DIR = BASE_DIR / "logs"
 MEMORY_DIR = BASE_DIR / "memory"
+PROPOSALS_DIR = BASE_DIR / "proposals"
+PLUGINS_DIR = BASE_DIR / "plugins"
 SKILLS_TEMPLATE = BASE_DIR / "SKILLS.template.md"
 PROVIDER_LOG = LOG_DIR / "provider.log"
 HARNESS_LOG = LOG_DIR / "harness_stdout.log"
+HARNESS_PID_FILE = LOG_DIR / "harness.pid"
+RRF_LOCK_FILE = MEMORY_DIR / ".rrf.lock"
+
+# POSIX-only resilience knobs (no new deps; JSON only, no pickle).
+STALL_SECS = 120          # log silence (mtime+size) before a run counts as stalled
+WATCHDOG_THRESHOLD = 300  # absolute pid age before a stale pid file is reaped
+MAX_AGENT_RETRIES = 3     # fresh `opencode run` respawns per task (LLM reset)
+ERROR_PATTERNS = re.compile(
+    r"Traceback|TimeoutExpired|Connection|Timeout|429|500|502|503|"
+    r"rate limit|ECONNRESET|ECONNREFUSED|BrokenPipe|SIGHUP|SIGTERM|SIGKILL",
+    re.IGNORECASE,
+)
 
 SENSITIVE_KEY_PATTERNS = [
     r".*_API_KEY$", r".*_SECRET.*", r".*_TOKEN.*", r"SECRET_.*",
@@ -114,6 +128,28 @@ SKILLS_SCHEMA = {
 
 CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
 
+# Cross-run goals: one durable note per objective. Loaded every run, updated
+# by the agent at task end. Cron reruns the harness; the note carries progress.
+GOALS_SCHEMA = {
+    "type": "object",
+    "required": ["schema", "goals"],
+    "properties": {
+        "schema": {"type": "string"},
+        "goals": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["objective", "status"],
+                "properties": {
+                    "objective": {"type": "string"},
+                    "progress": {"type": "string"},
+                    "status": {"type": "string", "enum": ["active", "paused", "complete"]},
+                },
+            },
+        },
+    },
+}
+
 def _validate_value(value: Any, schema: Dict) -> bool:
     expected_type = schema.get("type")
     if expected_type == "string": return isinstance(value, str)
@@ -135,16 +171,87 @@ def validate_json_schema(data: Any, schema: Dict) -> bool:
     try: return _validate_value(data, schema)
     except Exception: return False
 
+HISTORY_DIR = MEMORY_DIR / "history"
+HISTORY_KEEP = 50
+
+
+def _snapshot_memory(path: Path) -> None:
+    """Copy the current memory file into versioned history (best-effort).
+
+    Called inside the writer lock before replace. Cap enforced by age.
+    """
+    try:
+        if MEMORY_DIR not in path.resolve().parents and path.resolve() != MEMORY_DIR:
+            return
+    except OSError:
+        return
+    if not path.exists():
+        return
+    try:
+        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S-%fZ")
+        dest = HISTORY_DIR / f"{stamp}-{path.name}"
+        with open(path, "rb") as src, open(dest, "wb") as dst:
+            dst.write(src.read())
+        versions = sorted(HISTORY_DIR.glob(f"*-{path.name}"))
+        for old in versions[:-HISTORY_KEEP]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def rollback_memory(name: str, stamp: Optional[str] = None) -> Path:
+    """Restore a memory file from history through the normal write path.
+
+    The restore itself versions, so the chain is never broken.
+    `stamp`: prefix match on version filename, or None for latest.
+    Returns the restored version path. Raises ValueError if not found.
+    """
+    src_name = Path(name).name
+    versions = sorted(HISTORY_DIR.glob(f"*-{src_name}"))
+    if stamp:
+        versions = [v for v in versions if v.name.startswith(stamp)]
+    if not versions:
+        raise ValueError(f"No history for {src_name} (stamp={stamp})")
+    chosen = versions[-1]
+    try:
+        data = json.loads(chosen.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError(f"History file unreadable: {chosen}: {e}")
+    dest = MEMORY_DIR / src_name
+    schema = None
+    if src_name == "global_memory.json":
+        schema = MEMORY_SCHEMA
+    elif src_name == "skills.json":
+        schema = SKILLS_SCHEMA
+    elif src_name == "goals.json":
+        schema = GOALS_SCHEMA
+    atomic_write_json(dest, data, validate_schema=schema)
+    return chosen
+
+
 def atomic_write_json(path: Path, data: Any, validate_schema: Optional[Dict] = None) -> None:
     if validate_schema and not validate_json_schema(data, validate_schema):
         raise ValueError(f"Data does not match required schema for {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp") as tmp:
-        tmp.write(json_dumps(data, indent=2, ensure_ascii=False))
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    # POSIX cross-process guard: serialize writers via a shared lock file.
+    # Readers take LOCK_SH in atomic_read_json; writers take LOCK_EX here.
+    RRF_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(RRF_LOCK_FILE, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            _snapshot_memory(path)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp") as tmp:
+                tmp.write(json_dumps(data, indent=2, ensure_ascii=False))
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp_path = Path(tmp.name)
+            os.replace(tmp_path, path)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 def atomic_read_json(path: Path, default: Any = None, validate_schema: Optional[Dict] = None) -> Any:
     if not path.exists(): return default
@@ -164,6 +271,110 @@ def find_free_port(start_port: int = 8080) -> int:
             if s.connect_ex(("127.0.0.1", port)) != 0: return port
         port += 1
     raise RuntimeError("No free ports available.")
+
+# ==============================================================================
+# POSIX Process Management & Watchdog (pid file + log validation)
+# ==============================================================================
+def write_pid_file() -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    meta = {"pid": os.getpid(), "pgid": os.getpgid(0), "start_time": time.time()}
+    tmp = HARNESS_PID_FILE.with_suffix(".pid.tmp")
+    tmp.write_text(json_dumps(meta), encoding="utf-8")
+    os.replace(tmp, HARNESS_PID_FILE)
+
+def clear_pid_file() -> None:
+    try:
+        HARNESS_PID_FILE.unlink()
+    except OSError:
+        pass
+
+def is_valid_python_process(pid: int) -> bool:
+    """POSIX-only: guard against killing a recycled PID (persistence.txt, stripped)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"python" in f.read().lower()
+    except OSError:
+        return False
+
+def kill_process_tree(pid: int, pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+def _newest_log_mtime(paths) -> float:
+    newest = 0.0
+    for p in paths:
+        try:
+            mt = p.stat().st_mtime
+            if mt > newest:
+                newest = mt
+        except OSError:
+            continue
+    return newest
+
+def _tail_matches(path: Path, max_bytes: int = 65536) -> bool:
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            f.seek(max(0, size - max_bytes))
+            tail = f.read().decode("utf-8", errors="replace")
+        return bool(ERROR_PATTERNS.search(tail))
+    except OSError:
+        return False
+
+def run_watchdog() -> int:
+    """Interval check (cron): stale pid, error signatures, log silence. Returns exit code."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if not HARNESS_PID_FILE.exists():
+        print("watchdog: no pid file, nothing to check")
+        return 0
+    try:
+        data = json.loads(HARNESS_PID_FILE.read_text(encoding="utf-8"))
+        pid = int(data["pid"])
+        pgid = int(data.get("pgid", pid))
+        start_time = float(data.get("start_time", 0))
+    except (ValueError, KeyError, json.JSONDecodeError):
+        # Corrupt pid file: reap only if stale on disk, else leave for the owner.
+        try:
+            if time.time() - HARNESS_PID_FILE.stat().st_mtime > WATCHDOG_THRESHOLD:
+                HARNESS_PID_FILE.unlink()
+                print("watchdog: removed corrupt stale pid file")
+        except OSError:
+            pass
+        return 0
+
+    alive = os.path.exists(f"/proc/{pid}")
+    now = time.time()
+    watched = sorted(LOG_DIR.glob("*_agent.log")) + sorted(LOG_DIR.glob("*_trajectory.jsonl")) + sorted(LOG_DIR.glob("*_env.log"))
+    newest = _newest_log_mtime(watched)
+    errors = [p for p in LOG_DIR.glob("*_agent.log") if _tail_matches(p)]
+
+    if errors:
+        HARNESS_LOGGER.warning("watchdog: error signatures in %s", [str(p) for p in errors])
+
+    if not alive:
+        if now - newest > STALL_SECS or now - start_time > WATCHDOG_THRESHOLD:
+            try:
+                HARNESS_PID_FILE.unlink()
+            except OSError:
+                pass
+            print("watchdog: owner gone, reaped stale pid file")
+        return 0
+
+    # Owner alive: kill only on proven silence (expected activity missing).
+    if watched and (now - newest) > STALL_SECS:
+        if is_valid_python_process(pid):
+            kill_process_tree(pid, pgid)
+            HARNESS_LOGGER.warning("watchdog: killed stalled tree pid=%d silent=%.0fs", pid, now - newest)
+            print(f"watchdog: killed stalled tree pid={pid}")
+        try:
+            HARNESS_PID_FILE.unlink()
+        except OSError:
+            pass
+        return 1
+    print("watchdog: ok")
+    return 0
 
 # ==============================================================================
 # Logging Utilities
@@ -214,7 +425,7 @@ def truncate_observation(obs: Any, max_chars: int = MAX_CONTEXT_CHARS) -> Any:
 
 class TaskSession:
     MAX_OUTCOME_LOG_SIZE = 10000
-    def __init__(self, env: BaseEnvironment, task_id: str, max_actions: int):
+    def __init__(self, env: BaseEnvironment, task_id: str, max_actions: int, resume: bool = False):
         self.env = env
         self.task_id = task_id
         self.safe_task_id = sanitize_task_id(task_id)
@@ -226,12 +437,17 @@ class TaskSession:
         self.outcome_log = []
         self._lock = threading.Lock()
         self.log_path = LOG_DIR / f"{self.safe_task_id}_env.log"
-        self.log_path.write_text("")
         # Structured JSONL trajectory (machine-readable twin of env.log).
         # env.log stays human-readable for backtest scripts; trajectory.jsonl
         # carries pre/post obs + predicted_outcome for failure-pattern analysis.
         self.trajectory_path = LOG_DIR / f"{self.safe_task_id}_trajectory.jsonl"
-        self.trajectory_path.write_text("")
+        if resume and self.trajectory_path.exists():
+            # Keep history for replay; mark the seam in the human log.
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write("--- resume ---\n")
+        else:
+            self.log_path.write_text("")
+            self.trajectory_path.write_text("")
         self.obs = self.env.start(task_id)
         self.log_frame()
 
@@ -283,6 +499,7 @@ class TaskSession:
                     "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     "action": str(action_payload.get("action", "")),
                     "predicted_outcome": pred,
+                    "payload": action_payload,
                     "pre_obs": pre_obs,
                     "post_obs": self.obs,
                     "done": self.done,
@@ -291,6 +508,61 @@ class TaskSession:
             except Exception:
                 HARNESS_LOGGER.warning("trajectory log failed at step %d", self.step_count, exc_info=True)
             return {"step": self.step_count, "done": self.done, "is_win": self.is_win, "obs": self.obs}
+
+def _trajectory_replayable(path: Path) -> bool:
+    """True if every trajectory line carries a full action payload.
+
+    Old-format lines (action string only) cannot rebuild env state;
+    those histories resume fresh instead of replaying half-blind.
+    """
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError:
+        return False
+    if not lines:
+        return False
+    for ln in lines:
+        try:
+            entry = json.loads(ln)
+        except json.JSONDecodeError:
+            return False
+        payload = entry.get("payload")
+        if not isinstance(payload, dict) or "action" not in payload:
+            return False
+    return True
+
+
+def replay_session(session: TaskSession) -> int:
+    """Re-apply logged payloads to rebuild env state after a restart.
+
+    Deterministic envs land exactly where the run died; the agent continues
+    live from there. Stochastic envs must not use this (documented, not gated).
+    Returns the number of replayed steps.
+    """
+    try:
+        lines = [ln for ln in session.trajectory_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError:
+        return 0
+    replayed = 0
+    for ln in lines:
+        if session.done or session.step_count >= session.max_actions:
+            break
+        try:
+            payload = json.loads(ln).get("payload")
+        except json.JSONDecodeError:
+            break
+        if not isinstance(payload, dict) or "action" not in payload:
+            break
+        payload = dict(payload)
+        if not isinstance(payload.get("predicted_outcome"), str) or not payload["predicted_outcome"].strip():
+            payload["predicted_outcome"] = "replay: resume continuation"
+        try:
+            session.step(payload)
+        except Exception:
+            break
+        replayed += 1
+    return replayed
+
 
 # ==============================================================================
 # Server & Request Extraction
@@ -371,6 +643,17 @@ def ensure_skills_store() -> Path:
         }
         atomic_write_json(skills_path, existing, validate_schema=SKILLS_SCHEMA)
     return skills_path
+
+def ensure_goals_store() -> Path:
+    goals_path = MEMORY_DIR / "goals.json"
+    existing = atomic_read_json(goals_path, default=None, validate_schema=GOALS_SCHEMA)
+    if existing is None:
+        existing = {
+            "schema": "Cross-run objectives. Schema: [{'objective': '...', 'progress': '...', 'status': 'active|paused|complete'}]",
+            "goals": [],
+        }
+        atomic_write_json(goals_path, existing, validate_schema=GOALS_SCHEMA)
+    return goals_path
 
 
 def bootstrap_from(source: str) -> Dict[str, Any]:
@@ -490,6 +773,22 @@ def run_task_agent(session: TaskSession, port: int, timeout: int, model: Optiona
         atomic_write_json(global_memory_path, initial_memory, validate_schema=MEMORY_SCHEMA)
 
     skills_path = ensure_skills_store()
+    goals_path = ensure_goals_store()
+    goals_data = atomic_read_json(goals_path, default={"goals": []})
+    active_goals = [g for g in goals_data.get("goals", [])
+                    if isinstance(g, dict) and g.get("status") == "active"]
+    if active_goals:
+        goals_lines = "\n".join(
+            f"- {g.get('objective', '')} [progress: {g.get('progress', '')}]"
+            for g in active_goals
+        )
+        goals_text = (
+            f"Open cross-run goals (from {goals_path}):\n{goals_lines}\n"
+            f"At task end, update `progress` for goals you advanced and set "
+            f"`status` to complete only when done.\n\n"
+        )
+    else:
+        goals_text = ""
 
     skills_text = SKILLS_TEMPLATE.read_text(encoding="utf-8")
     valid_actions_str = ", ".join(session.env.get_valid_actions())
@@ -513,6 +812,9 @@ def run_task_agent(session: TaskSession, port: int, timeout: int, model: Optiona
         f"stop and codify instead of duplicating.\n"
         f"Memory hygiene: domain = plugin canonical domain (e.g. `{session.env.get_domain()}`), "
         f"never the task id; dedupe rules by text keeping higher confidence.\n"
+        f"Draft code (new files only, never overwrite): if a task needs new physics or a "
+        f"new DSL op, write proposals/<name>.py (BaseEnvironment subclass) and run it "
+        f"via --env <name>; a human promotes it to plugins/ with --approve. Explore freely.\n"
         f"The /step gate is enforced: missing or empty predicted_outcome returns HTTP 400 "
         f"and does not advance the environment. This is non-negotiable.\n"
         f"--------------------------------------------------------------------\n"
@@ -529,7 +831,9 @@ def run_task_agent(session: TaskSession, port: int, timeout: int, model: Optiona
         f"The server automatically logs every frame encountered to: {session.log_path}\n"
         f"Structured trajectory JSONL: {session.trajectory_path}\n"
         f"The structured cross-task memory file (JSON) is located at: {global_memory_path}\n"
-        f"Reusable skills file (JSON) is located at: {skills_path}\n\n"
+        f"Reusable skills file (JSON) is located at: {skills_path}\n"
+        f"Cross-run goals file (JSON) is located at: {goals_path}\n\n"
+        f"{goals_text}"
         f"--- WORKFLOW AND SKILLS ---\n{skills_text}\n---------------------------\n"
         f"{autonomy_addendum}\n"
         f"Instructions:\n"
@@ -541,42 +845,103 @@ def run_task_agent(session: TaskSession, port: int, timeout: int, model: Optiona
     )
 
     print(f"Spawning opencode agent for {session.task_id}...")
-    start_time, proc = time.time(), None
-    try:
-        cmd = ["opencode", "run"]
-        if model:
-            cmd += ["-m", model]
-        if variant:
-            cmd += ["--variant", variant]
-        cmd += [prompt]
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env=create_safe_env(), start_new_session=True,
-        )
+    start_time = time.time()
+    attempt_logs: list = []
+    attempts = 0
+    while attempts < MAX_AGENT_RETRIES:
+        attempts += 1
+        proc = None
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-            returncode = proc.returncode
-        except subprocess.TimeoutExpired:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            try: stdout, stderr = proc.communicate(timeout=5)
+            cmd = ["opencode", "run"]
+            if model:
+                cmd += ["-m", model]
+            if variant:
+                cmd += ["--variant", variant]
+            cmd += [prompt]
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=create_safe_env(), start_new_session=True,
+            )
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+                returncode = proc.returncode
             except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                stdout, stderr = proc.communicate()
-            returncode = -1
+                # LLM reset path: SIGTERM grace, then SIGKILL the whole group.
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    stdout, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    kill_process_tree(proc.pid, os.getpgid(proc.pid))
+                    stdout, stderr = proc.communicate()
+                returncode = -1
+                HARNESS_LOGGER.warning("task %s attempt %d: LLM timeout, reset", session.task_id, attempts)
 
-        (LOG_DIR / f"{session.safe_task_id}_agent.log").write_text(
-            f"--- RETURNCODE: {returncode} DURATION: {time.time() - start_time:.2f}s ---\n"
-            f"--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n", encoding="utf-8"
-        )
-    except Exception as e:
-        if proc and proc.poll() is None:
-            try: os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except Exception: pass
-        (LOG_DIR / f"{session.safe_task_id}_agent.log").write_text(
-            f"--- EXCEPTION after {time.time() - start_time:.2f}s ---\n{traceback.format_exc()}\n", encoding="utf-8"
-        )
+            attempt_logs.append(
+                f"--- ATTEMPT {attempts} RETURNCODE: {returncode} "
+                f"DURATION: {time.time() - start_time:.2f}s ---\n"
+                f"--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n"
+            )
+            # Success (or task solved mid-run): stop retrying.
+            if returncode == 0 or session.done:
+                break
+            # Retryable failure: non-zero exit or error signatures in output.
+            if not ERROR_PATTERNS.search(f"{stdout}\n{stderr}"):
+                break
+            HARNESS_LOGGER.warning("task %s attempt %d: retryable error, reset", session.task_id, attempts)
+        except Exception:
+            attempt_logs.append(f"--- ATTEMPT {attempts} EXCEPTION ---\n{traceback.format_exc()}\n")
+            if proc and proc.poll() is None:
+                try:
+                    kill_process_tree(proc.pid, os.getpgid(proc.pid))
+                except Exception:
+                    pass
+        if attempts < MAX_AGENT_RETRIES and not session.done:
+            time.sleep(5 * attempts)
+
+    (LOG_DIR / f"{session.safe_task_id}_agent.log").write_text(
+        "".join(attempt_logs), encoding="utf-8"
+    )
 
     return time.time() - start_time
+
+def run_status(results_path: str) -> int:
+    """Read-only status: pid, per-task progress, log freshness. Never writes."""
+    now = time.time()
+    if HARNESS_PID_FILE.exists():
+        try:
+            data = json.loads(HARNESS_PID_FILE.read_text(encoding="utf-8"))
+            pid = int(data["pid"])
+            alive = os.path.exists(f"/proc/{pid}")
+            age = now - float(data.get("start_time", now))
+            print(f"harness: pid={pid} alive={alive} uptime={age:.0f}s")
+        except (ValueError, KeyError, json.JSONDecodeError, OSError):
+            print("harness: pid file unreadable")
+    else:
+        print("harness: not running (no pid file)")
+    try:
+        prior = json.loads(Path(results_path).read_text(encoding="utf-8"))
+        print(f"results: {results_path} status={prior.get('status')}")
+        for r in prior.get("results", []):
+            print(f"  {r.get('task_id')}: solved={r.get('solved')} actions={r.get('actions_taken')}")
+    except (OSError, json.JSONDecodeError):
+        print(f"results: none at {results_path}")
+    trajs = sorted(LOG_DIR.glob("*_trajectory.jsonl"))
+    if not trajs:
+        print("trajectories: none")
+    for t in trajs:
+        try:
+            lines = [ln for ln in t.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            last = json.loads(lines[-1]) if lines else {}
+            fresh = now - t.stat().st_mtime
+            print(f"  {t.stem}: steps={len(lines)} last_step={last.get('step')} "
+                  f"done={last.get('done')} win={last.get('is_win')} fresh={fresh:.0f}s ago")
+        except (OSError, json.JSONDecodeError):
+            print(f"  {t.stem}: unreadable")
+    return 0
+
 
 def sanitize_env_name(env_name: str) -> str:
     """Allow only safe Python module names to prevent path traversal."""
@@ -616,17 +981,26 @@ def get_plugin_environment(env_name: str) -> BaseEnvironment:
     """
     Truly dynamic plugin loader.
     - Sanitizes env_name to prevent traversal
-    - Uses importlib to load plugins.{env_name}
+    - Uses importlib to load plugins.{env_name}, falling back to
+      proposals.{env_name} so LLM drafts run at once without touching live code
     - Finds first concrete subclass of BaseEnvironment in the module
     - Raises with helpful list of available plugins on failure
     """
     env_name = sanitize_env_name(env_name)
+    module = None
+    origin = ""
     try:
         module = importlib.import_module(f"plugins.{env_name}")
-    except ModuleNotFoundError as e:
-        available = list_available_plugins()
-        hint = f" Available: {sorted(available.keys())}" if available else ""
-        raise ValueError(f"Unknown environment plugin '{env_name}'.{hint}") from e
+        origin = f"plugins/{env_name}.py"
+    except ModuleNotFoundError:
+        try:
+            module = importlib.import_module(f"proposals.{env_name}")
+            origin = f"proposals/{env_name}.py"
+            HARNESS_LOGGER.info("loaded draft proposal env '%s' (not yet approved)", env_name)
+        except ModuleNotFoundError as e:
+            available = list_available_plugins()
+            hint = f" Available: {sorted(available.keys())}" if available else ""
+            raise ValueError(f"Unknown environment plugin '{env_name}'.{hint}") from e
 
     # Find concrete subclasses
     candidates = []
@@ -637,10 +1011,125 @@ def get_plugin_environment(env_name: str) -> BaseEnvironment:
                 candidates.append(obj)
 
     if not candidates:
-        raise ValueError(f"Plugin '{env_name}' loaded but no BaseEnvironment subclass found in plugins/{env_name}.py")
+        raise ValueError(f"Plugin '{env_name}' loaded but no BaseEnvironment subclass found in {origin or 'module'}")
     if len(candidates) > 1:
         HARNESS_LOGGER.warning(f"Plugin '{env_name}' has multiple env classes {candidates}, using {candidates[0].__name__}")
     return candidates[0]()
+
+
+def list_proposals() -> Dict[str, str]:
+    """Scan proposals/ for draft plugin files (new-files-only). Returns {name: note}."""
+    out: Dict[str, str] = {}
+    if not PROPOSALS_DIR.exists():
+        return out
+    live = set(list_available_plugins().keys())
+    for p in sorted(PROPOSALS_DIR.glob("*.py")):
+        if p.name.startswith("_"):
+            continue
+        name = p.stem
+        note = "collides with live plugins/" if name in live else "draft"
+        out[name] = note
+    return out
+
+
+def test_proposal(env_name: str) -> int:
+    """Contract smoke for one draft file. Exit 0 = runnable draft, nonzero = fix."""
+    try:
+        env_name = sanitize_env_name(env_name)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    src = PROPOSALS_DIR / f"{env_name}.py"
+    if not src.exists():
+        print(f"ERROR: no draft proposals/{env_name}.py", file=sys.stderr)
+        return 2
+    if (PLUGINS_DIR / f"{env_name}.py").exists():
+        print(f"ERROR: '{env_name}' already live in plugins/ (new-files-only: pick a new name)",
+              file=sys.stderr)
+        return 2
+    try:
+        for mod in (f"proposals.{env_name}", f"plugins.{env_name}"):
+            sys.modules.pop(mod, None)
+        module = importlib.import_module(f"proposals.{env_name}")
+    except Exception as e:
+        print(f"FAIL import: {e}", file=sys.stderr)
+        return 1
+    cands = [o for _, o in inspect.getmembers(module, inspect.isclass)
+             if issubclass(o, BaseEnvironment) and o is not BaseEnvironment
+             and o.__module__ == module.__name__]
+    if not cands:
+        print(f"FAIL: no BaseEnvironment subclass defined in proposals/{env_name}.py",
+              file=sys.stderr)
+        return 1
+    try:
+        env = cands[0]()
+        actions = env.get_valid_actions()
+        assert isinstance(actions, list) and actions and all(isinstance(a, str) for a in actions)
+        assert isinstance(env.get_domain(), str) and env.get_domain()
+        env.get_description()
+        env.get_observation_schema()
+    except Exception as e:
+        print(f"FAIL contract: {e}", file=sys.stderr)
+        return 1
+    # Deep behavior (win-paths, 4+ chains) is proven by live agent runs, not here.
+    print(f"ok draft '{env_name}': {cands[0].__name__} domain={env.get_domain()} "
+          f"actions={len(actions)} (run: --env {env_name} --tasks <id>)")
+    return 0
+
+
+def approve_proposal(env_name: str) -> int:
+    """Human promote: proposals/<name>.py -> plugins/<name>.py. New files only."""
+    try:
+        env_name = sanitize_env_name(env_name)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    if test_proposal(env_name) != 0:
+        print("approve refused: draft fails contract smoke", file=sys.stderr)
+        return 1
+    src = PROPOSALS_DIR / f"{env_name}.py"
+    dest = PLUGINS_DIR / f"{env_name}.py"
+    if dest.exists():
+        print(f"ERROR: plugins/{env_name}.py exists (new-files-only, refusing overwrite)",
+              file=sys.stderr)
+        return 2
+    try:
+        data = src.read_bytes()
+        tmp = dest.with_suffix(".py.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except OSError as e:
+        print(f"ERROR promoting: {e}", file=sys.stderr)
+        return 1
+    HARNESS_LOGGER.info("approved proposal '%s' -> plugins/%s.py", env_name, env_name)
+    print(f"Approved proposals/{env_name}.py -> plugins/{env_name}.py")
+    print(f"Next: python3 scripts/packet_check.py && python3 -m core.harness --list-envs")
+    return 0
+
+
+def reject_proposal(env_name: str) -> int:
+    """Human discard: delete the draft file (audit stays in git history if committed)."""
+    try:
+        env_name = sanitize_env_name(env_name)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    src = PROPOSALS_DIR / f"{env_name}.py"
+    if not src.exists():
+        print(f"ERROR: no draft proposals/{env_name}.py", file=sys.stderr)
+        return 2
+    try:
+        src.unlink()
+    except OSError as e:
+        print(f"ERROR deleting: {e}", file=sys.stderr)
+        return 1
+    for cache in (PROPOSALS_DIR / "__pycache__").glob(f"{env_name}.*"):
+        try:
+            cache.unlink()
+        except OSError:
+            pass
+    print(f"Rejected (deleted) proposals/{env_name}.py")
+    return 0
 
 
 def main():
@@ -655,7 +1144,52 @@ def main():
     parser.add_argument("--model", default=None, help="Model for opencode run, e.g. openrouter/nvidia/nemotron-3-ultra-550b-a55b:free (default: opencode default)")
     parser.add_argument("--variant", default=None, help="Model variant for reasoning effort, e.g. high, max, minimal (default: none)")
     parser.add_argument("--list-envs", action="store_true", help="List available plugins and exit")
+    parser.add_argument("--list-proposals", action="store_true", help="List draft proposal files and exit")
+    parser.add_argument("--test-proposal", default=None, metavar="NAME", help="Contract smoke for proposals/<NAME>.py")
+    parser.add_argument("--approve", default=None, metavar="NAME", help="Promote proposals/<NAME>.py to plugins/<NAME>.py (new files only)")
+    parser.add_argument("--reject", default=None, metavar="NAME", help="Delete proposals/<NAME>.py")
+    parser.add_argument("--watchdog", action="store_true", help="Interval check: stale pid, error signatures, log silence (cron-safe, exits)")
+    parser.add_argument("--resume", action="store_true", help="Skip solved tasks; replay unfinished trajectories to rebuild state")
+    parser.add_argument("--goal", default=None, help="Record a cross-run goal objective, then continue the run")
+    parser.add_argument("--status", action="store_true", help="Read-only view: pid, per-task progress, log freshness")
+    parser.add_argument("--rollback", nargs="?", const="latest", default=None, metavar="STAMP",
+                        help="Restore memory from history (latest or stamp prefix); use with --rollback-file")
+    parser.add_argument("--rollback-file", default="global_memory.json", help="Memory file to roll back")
     args = parser.parse_args()
+
+    if args.watchdog:
+        sys.exit(run_watchdog())
+
+    if args.status:
+        sys.exit(run_status(args.results))
+
+    if args.rollback is not None:
+        try:
+            chosen = rollback_memory(args.rollback_file, None if args.rollback == "latest" else args.rollback)
+            print(f"Rolled back {args.rollback_file} to {chosen.name}")
+        except ValueError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            sys.exit(4)
+        sys.exit(0)
+
+    if args.list_proposals:
+        drafts = list_proposals()
+        if not drafts:
+            print("No drafts in proposals/")
+        else:
+            print("Draft proposals (new-files-only, run via --env <name>):")
+            for name, note in sorted(drafts.items()):
+                print(f"  - {name}: {note}")
+        sys.exit(0)
+
+    if args.test_proposal:
+        sys.exit(test_proposal(args.test_proposal))
+
+    if args.approve:
+        sys.exit(approve_proposal(args.approve))
+
+    if args.reject:
+        sys.exit(reject_proposal(args.reject))
 
     if args.list_envs:
         available = list_available_plugins()
@@ -672,11 +1206,26 @@ def main():
                     print(f"    -> {name}: domain={env.get_domain()}, actions={env.get_valid_actions()}, desc={env.get_description()[:80]}")
                 except Exception as e:
                     print(f"    -> {name}: load error: {e}")
+            drafts = list_proposals()
+            if drafts:
+                print("Draft proposals (usable via --env <name>, needs --approve):")
+                for name, note in sorted(drafts.items()):
+                    print(f"  - {name}: {note}")
         sys.exit(0)
 
     LOG_DIR.mkdir(exist_ok=True)
     MEMORY_DIR.mkdir(exist_ok=True)
     ensure_skills_store()
+    ensure_goals_store()
+
+    if args.goal:
+        goals_path = ensure_goals_store()
+        goals_data = atomic_read_json(goals_path, default=None, validate_schema=GOALS_SCHEMA)
+        if goals_data is None:
+            goals_data = {"schema": "Cross-run objectives.", "goals": []}
+        goals_data["goals"].append({"objective": args.goal, "progress": "", "status": "active"})
+        atomic_write_json(goals_path, goals_data, validate_schema=GOALS_SCHEMA)
+        print(f"Goal recorded: {args.goal}")
 
     if args.bootstrap_from:
         try:
@@ -695,37 +1244,79 @@ def main():
     except ValueError as ve:
         print(f"ERROR: {ve}", file=sys.stderr)
         sys.exit(2)
+
+    done_tasks = set()
+    if args.resume:
+        try:
+            prior = json.loads(Path(args.results).read_text(encoding="utf-8"))
+            done_tasks = {r["task_id"] for r in prior.get("results", []) if r.get("solved")}
+            if done_tasks:
+                print(f"Resume: skipping already-solved {sorted(done_tasks)}")
+        except (OSError, json.JSONDecodeError, KeyError):
+            pass
+
     results = []
 
-    for task_id in args.tasks:
-        print(f"\nInitializing task session: {task_id}")
-        port = args.port if args.port else find_free_port()
-        session = TaskSession(env, task_id, args.max_actions)
+    write_pid_file()
+    try:
+        for task_id in args.tasks:
+            if task_id in done_tasks:
+                print(f"\nSkipping solved task (resume): {task_id}")
+                continue
+            print(f"\nInitializing task session: {task_id}")
+            try:
+                HARNESS_PID_FILE.touch(exist_ok=True)
+            except OSError:
+                pass
+            port = args.port if args.port else find_free_port()
+            traj_path = LOG_DIR / f"{sanitize_task_id(task_id)}_trajectory.jsonl"
+            resume_this = bool(args.resume) and _trajectory_replayable(traj_path)
+            if args.resume and traj_path.exists() and not resume_this:
+                # Old-format history cannot rebuild state; start clean.
+                for stale in (traj_path, LOG_DIR / f"{sanitize_task_id(task_id)}_env.log"):
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+            session = TaskSession(env, task_id, args.max_actions, resume=resume_this)
+            if resume_this:
+                replayed = replay_session(session)
+                print(f"Resumed {task_id}: replayed {replayed} steps")
 
-        server = ReusableThreadingHTTPServer(("127.0.0.1", port), create_api_handler(session))
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
+            server = ReusableThreadingHTTPServer(("127.0.0.1", port), create_api_handler(session))
+            server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            server_thread.start()
 
-        print(f"Background server listening on port {port}")
-        try:
-            duration = run_task_agent(session, port, args.timeout, model=args.model, variant=args.variant)
-            results.append({
-                "task_id": task_id, "solved": session.is_win, "actions_taken": session.step_count,
-                "duration_sec": round(duration, 2),
-                "trajectory": str(session.trajectory_path),
-                "env_log": str(session.log_path),
-                "outcome_log": session.outcome_log,
-            })
-        finally:
-            server.shutdown()
-            server.server_close()
-            server_thread.join(timeout=5)
+            print(f"Background server listening on port {port}")
+            try:
+                duration = run_task_agent(session, port, args.timeout, model=args.model, variant=args.variant)
+                results.append({
+                    "task_id": task_id, "solved": session.is_win, "actions_taken": session.step_count,
+                    "duration_sec": round(duration, 2),
+                    "trajectory": str(session.trajectory_path),
+                    "env_log": str(session.log_path),
+                    # Compact op collection for later DSL mining: ordered action
+                    # names + payload keys per step (full payloads stay in outcome_log).
+                    "op_sequence": [
+                        {"action": str(s.get("payload", {}).get("action", "")),
+                         "params": {k: v for k, v in s.get("payload", {}).items()
+                                    if k not in ("action", "predicted_outcome")}}
+                        for s in session.outcome_log
+                    ],
+                    "outcome_log": session.outcome_log,
+                })
+            finally:
+                server.shutdown()
+                server.server_close()
+                server_thread.join(timeout=5)
 
-        print(f"Session result for {task_id}: Win={session.is_win}, Steps={session.step_count}")
-        atomic_write_json(Path(args.results), {"results": results, "status": "partial"})
+            print(f"Session result for {task_id}: Win={session.is_win}, Steps={session.step_count}")
+            atomic_write_json(Path(args.results), {"results": results, "status": "partial"})
 
-    atomic_write_json(Path(args.results), {"results": results, "status": "complete"})
-    print(f"\nExecution complete. Summary generated at {args.results}")
+        atomic_write_json(Path(args.results), {"results": results, "status": "complete"})
+        print(f"\nExecution complete. Summary generated at {args.results}")
+    finally:
+        clear_pid_file()
 
 if __name__ == "__main__":
     main()

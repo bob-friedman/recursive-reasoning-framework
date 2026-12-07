@@ -43,14 +43,23 @@ class ArcStaticEnv(BaseEnvironment):
                 "SORTX", "TOPK", "BEAT", "STAMP", "FILL", "RECOLOR", "RESET"]
 
     # --- custom samples: samples/<task_id>.json (paste-and-run, no code) ---
-    # Format: {"rule": "fill"|"recolor"|"move"|"hollow"|"cover"|"mirror"|"tile"|"swap"
-    #          |"repeat"|"mrepeat"|"crop"|"center"|"rank"|"rotate"|"reflect"|"fall"
-    #          |"upscale"|"downscale"|"align"|"settle"|"sortx"|"topk"|"beat"
-    #          |"trim"|"frame"|"stamp"|"count"|"rot4",
-    #          "demos": [{"input": G, "output": G?}...],
-    #          "test": {"input": G, "output": G?}}. Outputs optional: omitted outputs are
-    # derived from the named rule (same ground-truth fns as built-ins).
+    # Two forms (both explorable; the test answer is never exposed live, only is_win):
+    #   1. {"rule": "<name>"|[ "<name>", ... ] (ordered sequence, 2+ steps),
+    #       "demos": [{"input": G, "output": G?}...], "test": {"input": G, "output": G?}}.
+    #      Outputs optional: omitted outputs are derived from the named rule(s).
+    #   2. No "rule" at all: {"demos": [{"input": G, "output": G}...],
+    #      "test": {"input": G, "output": G}}. All outputs required and used
+    #      directly as ground truth. This is the exploration form: any real ARC
+    #      task (including 4+ unknown chains) runs with zero pre-spec.
+    _RULES = ("fill", "recolor", "move", "hollow", "cover", "mirror",
+              "tile", "swap", "repeat", "mrepeat", "crop", "center",
+              "rank", "rotate", "reflect", "fall", "upscale",
+              "downscale", "align", "settle", "sortx", "topk",
+              "beat", "trim", "frame", "stamp", "count", "rot4")
+
     def _load_custom(self, task_id: str):
+        """Returns (rule_or_None, demo_ins, test_in, expected) where expected is
+        {"demos": [grids], "test": grid}. Rule absent => exploration form."""
         import json
         from pathlib import Path
         p = Path(__file__).resolve().parent.parent / "samples" / f"{task_id}.json"
@@ -60,18 +69,21 @@ class ArcStaticEnv(BaseEnvironment):
             doc = json.loads(p.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError) as e:
             raise ValueError(f"Cannot read samples/{task_id}.json: {e}")
-        rule = str(doc.get("rule", "")).lower()
-        if rule not in ("fill", "recolor", "move", "hollow", "cover", "mirror",
-                        "tile", "swap", "repeat", "mrepeat", "crop", "center",
-                        "rank", "rotate", "reflect", "fall", "upscale",
-                        "downscale", "align", "settle", "sortx", "topk",
-                        "beat", "trim", "frame", "stamp", "count", "rot4"):
-            raise ValueError(
-                f"samples/{task_id}.json: rule must be fill|recolor|move|hollow|cover|mirror|tile|swap|repeat|mrepeat|crop|center|rank|rotate|reflect|fall|upscale|downscale|align|settle|sortx|topk|beat|trim|frame|stamp|count|rot4")
+        raw = doc.get("rule", None)
+        if raw is None:
+            rule = None
+        else:
+            rule = [r.lower() for r in raw] if isinstance(raw, list) else str(raw).lower()
+            if isinstance(rule, list):
+                ok = len(rule) >= 2 and all(r in self._RULES for r in rule)
+            else:
+                ok = rule in self._RULES
+            if not ok:
+                raise ValueError(f"samples/{task_id}.json: rule must be a name or sequence of 2+ names from {self._RULES}")
         demos = doc.get("demos", [])
         if not isinstance(demos, list) or not demos:
             raise ValueError(f"samples/{task_id}.json: need >=1 demo with input")
-        demo_ins = []
+        demo_ins, demo_outs = [], []
         for i, d in enumerate(demos):
             if not isinstance(d, dict) or "input" not in d:
                 raise ValueError(f"samples/{task_id}.json: demo {i} needs 'input'")
@@ -79,14 +91,28 @@ class ArcStaticEnv(BaseEnvironment):
             demo_ins.append(gi)
             if "output" in d:  # verify supplied output matches the rule (else reject)
                 go = self._coerce_grid(d["output"], f"demo {i} output")
-                if self._rule_apply(rule, gi) != go:
+                if rule is not None and self._rule_apply(rule, gi) != go:
                     raise ValueError(
                         f"samples/{task_id}.json: demo {i} output contradicts rule '{rule}'")
+                demo_outs.append(go)
+            elif rule is not None:
+                demo_outs.append(self._rule_apply(rule, gi))
+            else:
+                raise ValueError(f"samples/{task_id}.json: demo {i} needs 'output' without a rule")
         test = doc.get("test", {})
         if not isinstance(test, dict) or "input" not in test:
             raise ValueError(f"samples/{task_id}.json: need test.input")
         test_in = self._coerce_grid(test["input"], "test input")
-        return rule, demo_ins, test_in
+        if "output" in test:
+            test_out = self._coerce_grid(test["output"], "test output")
+            if rule is not None and self._rule_apply(rule, test_in) != test_out:
+                raise ValueError(
+                    f"samples/{task_id}.json: test output contradicts rule '{rule}'")
+        elif rule is not None:
+            test_out = self._rule_apply(rule, test_in)
+        else:
+            raise ValueError(f"samples/{task_id}.json: need test.output without a rule")
+        return rule, demo_ins, test_in, {"demos": demo_outs, "test": test_out}
 
     @staticmethod
     def _coerce_grid(g, what: str):
@@ -106,7 +132,10 @@ class ArcStaticEnv(BaseEnvironment):
         custom = self._load_custom(task_id)
         if custom is not None:
             return custom
-        return self._spec_builtin(task_id)
+        rule, demo_ins, test_in = self._spec_builtin(task_id)
+        return (rule, demo_ins, test_in,
+                {"demos": [self._rule_apply(rule, d) for d in demo_ins],
+                 "test": self._rule_apply(rule, test_in)})
 
     def _spec_builtin(self, task_id: str):
         if task_id == "arc1_fill_1":
@@ -717,31 +746,13 @@ class ArcStaticEnv(BaseEnvironment):
                 [0, 0, 0, 0, 0, 0, 0],
             ]
             return "rot4", [d1, d2], test
-        if task_id == "arc1_chain_1":
-            # 2-step composition: RIGHT (slide color-1) then SWAP 1<->4.
-            # No single action reaches the goal (sweep-verified).
-            d1 = [
-                [0, 0, 0, 0, 0, 2],
-                [0, 1, 1, 4, 0, 2],
-                [0, 1, 0, 0, 0, 2],
-                [0, 0, 0, 0, 0, 2],
-            ]
-            d2 = [
-                [0, 0, 0, 0, 0, 0, 2],
-                [0, 1, 0, 4, 4, 0, 2],
-                [0, 1, 1, 0, 0, 0, 2],
-                [0, 0, 0, 0, 0, 0, 2],
-            ]
-            test = [
-                [0, 0, 0, 0, 0, 0, 2],
-                [0, 1, 1, 4, 0, 0, 2],
-                [0, 1, 0, 0, 0, 0, 2],
-                [0, 0, 0, 0, 0, 0, 2],
-            ]
-            return "chain_right_swap", [d1, d2], test
         raise ValueError(f"Unknown static task '{task_id}'")
 
-    def _rule_apply(self, rule: str, grid):
+    def _rule_apply(self, rule, grid):
+        if isinstance(rule, list):  # ordered composition, applied left to right
+            for r in rule:
+                grid = self._rule_apply(r, grid)
+            return grid
         if rule == "fill":
             out, _ = flood_fill_interior(grid, color=1)
             return out
@@ -833,10 +844,6 @@ class ArcStaticEnv(BaseEnvironment):
         if rule == "rot4":
             out, _ = cover_color(grid, color=4)
             return out
-        if rule == "chain_right_swap":
-            # 2-step composition: slide color-1 RIGHT once, then swap 1<->4
-            g = self._tmp._slide([row[:] for row in grid], "RIGHT", color=1)
-            return swap_colors(g, color_a=1, color_b=4)
         raise ValueError(rule)
 
     def _recolor_smallest(self, grid, to_color=3):
@@ -851,10 +858,11 @@ class ArcStaticEnv(BaseEnvironment):
 
     def start(self, task_id: str) -> Dict[str, Any]:
         self.task_id = task_id
-        rule, demo_ins, test_in = self._spec(task_id)
-        self.demos = [{"input": d, "output": self._rule_apply(rule, d)} for d in demo_ins]
+        rule, demo_ins, test_in, expected = self._spec(task_id)
+        self.demos = [{"input": d, "output": o}
+                      for d, o in zip(demo_ins, expected["demos"])]
         self.input_grid = [row[:] for row in test_in]
-        self.expected = self._rule_apply(rule, test_in)
+        self.expected = [row[:] for row in expected["test"]]
         assert self.expected != self.input_grid, f"{task_id}: test must require action"
         self.current = [row[:] for row in self.input_grid]
         return self._obs()

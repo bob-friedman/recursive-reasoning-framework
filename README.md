@@ -87,11 +87,11 @@ To test abstraction capability within highly constrained limits, an interactive 
 
 To confirm that the logic acquired in the interactive environment was not overfit to the training harness, the agent was evaluated on standard, static ARC tasks using an exact-match adapter (`plugins/arc_static_env.py`).
 
-* **Zero-Shot Generalization:** The agent was initially tested on novel grids with unfamiliar dimensions and object placements. Relying entirely on the 34-operation Domain-Specific Language (DSL) learned during interactive training, the agent achieved a 40/40 success rate across all evaluated runs (37 solved step-by-step and 3 solved in a single pass). Crucially, this transfer was achieved zero-shot, requiring no weight updates or adjustments to the underlying physics.
-* **Rigorous Validation Protocol:** To guarantee accurate results, the framework follows a strict rule: it only executes tasks it can mathematically score. While the AI agent is capable of using all 34 operational tools, the automated grader is programmed to evaluate 28 of them (e.g., **fill**, **recolor**, and **move**). The system rejects non-rectangular grid shapes, denies partial matches, and dismisses tasks it cannot verify.
+* **Zero-Shot Generalization:** The agent was initially tested on novel grids with unfamiliar dimensions and object placements. Relying entirely on a 30-operation Domain-Specific Language (DSL) learned during interactive training, the agent achieved a 40/40 success rate across all evaluated runs (37 solved step-by-step and 3 solved in a single pass). Crucially, this transfer was achieved zero-shot, requiring no weight updates or adjustments to the underlying physics.
+* **Rigorous Validation Protocol:** To guarantee accurate results, the framework follows a strict rule: it only executes tasks it can mathematically score. While the AI agent is capable of using all 30 operational tools, the automated grader is programmed to evaluate 28 of them (e.g., **fill**, **recolor**, and **move**). The system rejects non-rectangular grid shapes, denies partial matches, and dismisses tasks it cannot verify.
 * **External Validation on an ARC-1 Task:** Scanning all 400 official ARC-AGI-1 training tasks showed that only three could be solved with a single operation. The agent successfully solved one of these (`c59eb873`, an unauthored 5x5 to 10x10 upscale) in one step with a precise prediction (`samples/arc_real_upscale.json`). This marks a zero-shot win on an unseen task without writing any new rules.
 
-* **The Multi-Step Boundary:** The framework isolates single operations well, but combining them is currently a hurdle. For example, the two-step puzzle `arc1_chain_1` (slide right, then swap colors) passes the initial check but fails during live testing. A non-frontier AI agent tries single moves but fails to chain them together for a path to a solution.
+* **The Multi-Step Boundary:** The framework now successfully chains operations together on real ARC data. Out of 400 official training tasks, we found three that require exactly two steps. We tested two of them: `f25fbde4` (crop object, then upscale) and `a740d043` (replace a color, then crop). Unlike our earlier tests, the AI agent successfully combines these moves during live testing. It found the exact two-step paths without any special coaching, clearing our previous hurdle.
 
 ---
 
@@ -99,7 +99,8 @@ To confirm that the logic acquired in the interactive environment was not overfi
 
 ### Prerequisites
 
-* Python 3.12+
+* Python 3.10+
+* Linux or macOS (POSIX environment required for `fcntl` file locking and process-group management; use WSL on Windows).
 * An LLM provider accessible via OpenCode (the default agent driver for this framework).
 
 ### Installation
@@ -113,6 +114,13 @@ pip install -r requirements.txt
 ### Execution Examples
 
 ```bash
+# Inspect a live or past run (read-only):
+python3 -m core.harness --status
+
+# Roll memory back to the latest or a stamped version:
+python3 -m core.harness --rollback
+python3 -m core.harness --rollback 20260909T --rollback-file skills.json
+
 # State-machine demo (runs two sequential tasks):
 bash run-engine.sh  
 
@@ -132,11 +140,66 @@ python3 -m core.harness --env arc_static_env --tasks arc1_fill_1 arc1_recolor_1 
 python3 scripts/run_sample.py samples/my_puzzle.json
 ```
 
+### Unattended Execution & Self-Healing (Cron)
+
+Because LLM API calls can hang and agents become trapped in infinite loops, RRF is designed to run unattended via standard system cron jobs. It uses a POSIX-compliant, self-healing loop relying on two flags: `--watchdog` and `--resume`.
+
+*   **The Watchdog (`--watchdog`):** Designed to run at a high frequency (e.g., every minute). It checks the system's PID file (`memory/.rrf.lock` / `logs/harness.pid`) and monitors the modification times of the agent logs (`logs/*_agent.log`) and trajectories. If a process is alive but has produced no log activity for over 120 seconds (`STALL_SECS`), the watchdog assumes the LLM API is hung or the agent is deadlocked. It terminates the process tree and PID file, making way to start a new run.
+*   **State Rebuilding (`--resume`):** Designed to run at a lower frequency (e.g., hourly) to initiate tasks. When launched, it reads `results.json` to skip any puzzles already marked as solved. For interrupted tasks, it reads the machine-readable `trajectory.jsonl` file to replay prior actions and rebuild the environment state. The agent picks up where it was interrupted without expending of API tokens re-exploring. *(Note: `--resume` should only be used on deterministic environments).*
+*   **System Status (`--status`):** A read-only command that prints the current PID, uptime, solved tasks, and the age of the newest logs to help monitor the unattended loop.
+
+**Example Crontab Setup:**
+```bash
+# 1. Run the watchdog every minute to prune stalled processes
+* * * * * cd /path/to/rrf && python3 -m core.harness --watchdog >> logs/cron.log 2>&1
+
+# 2. Launch the harness every hour. It will resume where it left off 
+#    or else exit if all tasks in the list are already solved.
+0 * * * * cd /path/to/rrf && python3 -m core.harness --env state_machine --tasks task_1 task_2 --resume >> logs/cron.log 2>&1
+```
+
+> **⚠️ Important:** Cron jobs persist at the operating system level. When finished using the framework, it is necessary to run `crontab -e` again to delete or comment out these lines. Otherwise, the system will continue attempting to launch agents and may incur unintended LLM API charges.
+
 ---
 
 ## 5. Extending the Harness
 
 RRF is designed for seamless extensibility. Any Python file placed in the `plugins/` directory containing a `BaseEnvironment` subclass is auto-discovered. No harness edits or manual registrations are required.
+
+To facilitate autonomous language model exploration safely and systematically, newly generated environment files are isolated within a dedicated staging directory as computational drafts (e.g., `proposal_<name>.py`). This staging mechanism ensures that model-generated code undergoes evaluation before integration into the active system.
+
+The framework provides a suite of command-line tools to interact with, validate, and manage these staged environments. Operators can execute the following actions:
+
+**Execution and Testing**
+Draft environments can be run against specific tasks to observe their behavior:
+```bash
+python3 -m core.harness --env <name> --tasks <id>
+```
+
+**Structural Validation**
+To ensure the proposed environment adheres to the system contracts and formatting rules, a dedicated validation command is utilized:
+```bash
+python3 -m core.harness --test-proposal <name>
+```
+
+**Review and Lifecycle Management**
+All pending drafts can be reviewed collectively:
+```bash
+python3 -m core.harness --list-proposals
+```
+Following validation, explicit human oversight dictates the lifecycle of the proposed environment. Successful drafts are promoted to the live plugins directory using the approval command, which features built-in safeguards to prevent overwriting existing files:
+```bash
+python3 -m core.harness --approve <name>
+```
+Conversely, flawed or unnecessary proposals can be permanently discarded:
+```bash
+python3 -m core.harness --reject <name>
+```
+
+**Evaluation Capabilities and Scientific Isolation**
+Beyond basic environment staging, this framework supports advanced evaluation parameters, including custom ARC-style samples. These configurations support rule sequences containing multiple steps, enabling the exploration of complex, multi-stage logic chains, such as isolating four or more unknown sequential steps. 
+
+Throughout this entire execution and evaluation process, scientific isolation is maintained. The definitive test answers are hidden from the live environment. The system exposes only a boolean win-state to the model upon completion, preventing data leakage and ensuring that the model's reasoning capabilities are evaluated authentically.
 
 ### Creating a Plugin
 
@@ -256,9 +319,9 @@ Neither humans nor AI systems generate logic *ex nihilo*; rather, they map novel
 
 While standard machine learning architectures typically scale by continuously expanding their parameter counts, this framework posits that the operational primitives required for generalization are strictly bounded.
 
-Where previous exhaustive Domain-Specific Languages (such as Hodel's ARC-DSL) required approximately 160 fine-grained primitives, this framework utilizes coarser, highly generalized operators. This design scopes the experimental space to **34 operations**.
+Where previous exhaustive Domain-Specific Languages (such as Hodel's ARC-DSL) required approximately 160 fine-grained primitives, this framework utilizes coarser, highly generalized operators. This design scopes the experimental space to **30 operations**.
 
-These 34 operations cover foundational concept families (e.g., counting, tiling, gravity, nesting, scaling). The current set of operations is complete, demonstrating that the necessary set of conceptual primitives is highly constrained. The framework enforces a ceiling of 38 operations, reserving the remaining four slots exclusively for novel logic families.
+These 30 operations cover foundational concept families (e.g., counting, tiling, gravity, nesting, scaling). The current set of operations is complete, demonstrating that the necessary set of conceptual primitives is highly constrained. The framework enforces a ceiling of 38 operations, reserving the remaining eight slots exclusively for novel logic families.
 
 ---
 
@@ -280,6 +343,139 @@ Transitioning from discrete puzzle environments to biological or chemical data i
 Visual puzzles require rigorous relational logic that theoretically transfers seamlessly to abstract conceptual mapping. Within this computational framework, both spatial relationships and abstract scientific concepts are treated as reducible to algebraic expressions utilizing a shared set of primitives. 
 
 Just as a 2D grid matrix captures discrete binary relations (e.g., adjacency, containment, sequence), scaling the mathematical representations to multi-dimensional tensors allows for the encoding of N-ary relations, causal directed acyclic graphs (DAGs), and modality. The transition from foundational grid structures to tensor networks facilitates a higher-order relational logic, enabling the application of deterministic verification to multi-dimensional abstract concepts and complex data structures.
+
+---
+
+## 9. Self-Recursion in Practice
+
+This section documents the framework's initial self-recursive loop: upon task failure, the agent records a verified rule, derives a new operation based on that rule, and subsequently leverages the logic to complete the task in a single step.
+
+### 9.1 Exploration Without Pre-Specification
+
+Custom samples no longer require an explicit `rule` field (`plugins/arc_static_env.py`). A sample containing only demonstration input/output pairs alongside a test scenario executes natively. The expected grids function as the ground truth, while the final test answer remains hidden from the live environment (exposing only an `is_win` flag). The agent is required to deduce the transformation through structured exploration. Legacy samples containing predefined rules continue to function without modification. This architectural update removes the authoring bottleneck, allowing nearly the entire ARC-AGI-1 training set to be evaluated without any manual pre-specification of logical steps.
+
+### 9.2 The Draft Lifecycle and Operation Mining
+
+Autonomously generated code is systematically isolated in a `proposals/` directory instead of deployment to the active `plugins/` folder. This staging mechanism allows for safe execution and structural validation prior to integration. 
+
+Drafts can be executed for observation using the `--env <name>` flag. To ensure the generated code adheres to strict system contracts, specifically for verifying the presence of a `BaseEnvironment` subclass, valid action definitions, and correct domain boundaries, the draft must be evaluated by the validation command:
+```bash
+python3 -m core.harness --test-proposal <name>
+```
+
+Following execution and validation, the draft's lifecycle is managed via explicit promotion or deletion commands:
+*   **Approve:** Promotes the verified draft into the live plugins environment.
+    ```bash
+    python3 -m core.harness --approve <name>
+    ```
+*   **Reject:** Permanently discards the draft.
+    ```bash
+    python3 -m core.harness --reject <name>
+    ```
+
+**Operation Mining and Telemetry**
+Beyond execution management, the framework captures detailed telemetry to facilitate continuous improvement. Every execution record now logs an `op_sequence`, a chronological array detailing the specific action names and their associated parameters called during a run. This data enables granular operation analysis, allowing for the analysis of successful operational paths to determine which emergent behavioral patterns or logic chains warrant integration into the core framework.
+
+### 9.3 Case Study 7: Substitution Resolution (ARC 007bbfb7)
+
+An evaluation was conducted using a standard ARC-AGI-1 task (`007bbfb7`, loaded as `samples/007bbfb7.json` during the experiment and retired from `samples/` after validation) that requires transforming a 3×3 input grid into a 9×9 output grid without any explicitly predefined algorithmic rules.
+
+*   **Initial Execution (Failure, 2 Steps)** 
+    During the initial attempt, the agent applied an `UPSCALE` operation. Upon observing a 6×6 output rather than the target 9×9 dimensions, it successfully falsified the pixel-replication hypothesis and triggered a state reset. Lacking an appropriate built-in action to proceed in the live environment, the agent autonomously generated a Python script to backtest a Kronecker self-substitution hypothesis (a logic model where non-zero cells expand into full copies of the input grid, and zero cells expand into blank blocks). After verifying this hypothesis across all available examples, the agent saved three high-confidence `arc_static` rules alongside a novel `fractal_kronecker_check` script in the persistent skills library. The task formally concluded as a failure because the active environment did not yet possess an action capable of executing per-cell pattern substitution.
+
+*   **Algorithmic Growth** 
+    To bridge this functional gap, the newly verified logic was formulated into an operational draft (`proposals/arc_subst_env.py`) that introduced a custom `SUBST` action. Following successful contract validation and deterministic verification during replay, this draft was approved and migrated to `plugins/arc_subst_env.py`.
+
+*   **Subsequent Execution (Success, 1 Step)** 
+    During the second attempt at the task, the agent successfully retrieved the stored fractal rules from its skills library and deployed the newly integrated `SUBST` operation to generate a perfect 9×9 prediction. Through this process, an initial analytical failure was converted into a single-step resolution, demonstrating the system's capacity to accumulate and operationalize new algorithmic knowledge without redundant exploration.
+
+### 9.4 The Verification Principle
+
+Success is strictly determined by validation against an established ground truth. Evaluations compare exact state outcomes (such as geometric grid matches) instead of evaluating the sequence of moves. This aligns with the standardization used in major ARC evaluations, where final grids are evaluated for static tasks, and objective in-environment conditions are required for interactive tasks. This principle explains the convergence observed during rule-free exploration: the hidden definitive answer renders every live hypothesis explicitly falsifiable. Consequently, inherited reasoning pathways represent verified logical frameworks and not stochastic successes.
+
+### 9.5 Cross-Model Knowledge Transfer
+
+The synthesis of discrete operations and semantic memory generates persistent execution trajectories that exist independent of the agent's neural weights. Instead of relying on transient inference, formally verified pathways, comprising learned rules, saved skills, and operational logs (`op_sequence`), are permanently preserved as modular artifacts. 
+
+Because this knowledge architecture is decoupled from the internal parameters of any specific model, these verified pathways can be seamlessly inherited across disparate tasks, independent operational sessions, and diverse language models. This mechanism is particularly advantageous for transferring complex reasoning capabilities to smaller, computationally efficient models specializing in discrete logic tasks. Ultimately, every successful self-recursion loop acts as a permanent expansion of the shared operational library, effectively eliminating redundant discovery phases in all future runs.
+
+### 9.6 The Parameterized Discovery Paradigm
+
+Environmental operations consist of two primary components: the operational verb (e.g., `STAMP`, `SWAP`, `MIRROR`) and its associated parameters (e.g., color indices, displacement vectors, symmetry axes). Identifying the correct operational verb is generally straightforward when referencing demonstrative inputs. Historically, however, precise parameterization created an analytical bottleneck. Agents frequently tested appropriate verbs using only default values; upon experiencing inevitable execution failures, they would erroneously conclude that the chosen operation was inherently invalid. 
+
+While simplistic tasks can often be resolved rapidly using these default parameters, complex environments, such as those featuring dense, multi-color grids, require the explicit discovery of precise numeric variables. 
+
+Recent tests demonstrate that this parameterization gap is fully traversable. For example, in a sample with complex symmetry, completion of the task advanced from a stalled analytical state to a verified, five-step resolution. This successful trajectory utilized an initial `SWAP` operation, followed by three parameterized `STAMP` actions, and concluded with a restorative `SWAP`. Furthermore, the framework's `op_sequence` telemetry ensures that every successfully discovered parameter is recorded. This logging mechanism guarantees that operational details, instead of just the high-level verbs, are integrated into the system's retained knowledge base.
+
+### 9.7 Runtime Breadth and Autonomous Synthesis
+
+In a recent evaluation batch comprising five authentic ARC tasks, each executed without predefined rule chains, the framework demonstrated robust capabilities in autonomous algorithmic synthesis. The test results yielded three categories of resolution:
+
+*   **Immediate Resolution:** One task achieved success via a single-step fill operation.
+*   **Recursive Loop Resolution:** Three tasks required recursive analytical loops to synthesize missing operations (specifically: per-cell substitution, whole-grid shifting, and whole-grid flipping). In each instance, an initial baseline failure was successfully transformed into a single-step victory following the integration of the newly discovered operation.
+*   **Compositional Resolution:** One task required a complex, five-step execution sequence to achieve symmetry completion.
+
+Notably, two of the recursive operational drafts were generated autonomously. In these cases, the agents outputted formalized proofs of algorithmic impossibility directly into the `proposals/` staging directory, initiating the process of verification, approval, and deduplication without human prompting. 
+
+Furthermore, cross-task knowledge transfer was seen during this batch run in two theoretically anticipated ways:
+1.  **Process Reuse:** The system successfully navigated novel logic families without analytical interference from previously established schemas.
+2.  **Systematic Elimination:** The agent definitively rejected existing, dead-end operations early in the execution cycle, conserving computational resources prior to synthesizing the novel actions required for task completion.
+
+### 9.8 Case Study 8: ARC-AGI-3 ft09 Adapter (Elementary Logic)
+
+**Rationale and Task Selection.** Following the conclusion of the breadth evaluation batch, alternative development pathways were deferred, including the cross-model transfer runs, expanded operation-hunting sequences, and Domain Specific Language (DSL) consolidation. Evaluation shifted over to the ARC-AGI-3 samples, an interactive, turn-based successor to static ARC benchmarks designed to evaluate exploration, goal inference, world-model construction, and action-efficient planning against human baselines.
+
+Among the publicly accessible environments, complex multi-action tasks (`ls20` and `vc33`) were set aside due to implementation overhead. The `ft09` (Elementary Logic) environment was selected: a deterministic, exactly falsifiable system characterized by tractable log volume and a minimal action space governed by $GF(2)$ matrix elimination.
+
+**Adapter Implementation.** The `plugins/arc3_ft09_env.py` module (managed via the `proposals/` approval lifecycle) implements a $5\times 5$ binary Lights-Out environment within an `arc3_logic` domain. Available operations include `TOGGLE(x,y)` (flipping a target cell and its orthogonal neighbors) and `RESET`. In accordance with ARC-AGI-3 design principles, the target pattern remains continuously visible as an interactive goal. Action validity is enforced via a `predicted_outcome` harness gate, requiring the agent to state the expected frame state prior to live execution to prevent unverified action sequences.
+
+**Results.**
+
+* **Level 1 (Single-step tutorial):** Task completed in 1 step (~31s) with a fully specified state prediction.
+* **Level 2 (Two-press overlapping composition):** Task completed in 2 steps (~72s).
+* **Level 3 (Three-press composition with partial cancellation):** Task completed in 3 steps.
+* **Level 4 (Reasoning probe — 21-lit scramble):** Resolved in 8 optimal steps. The agent utilized local $GF(2)$ linear algebra in Python to calculate an 8-operation solution set distinct from the generation scramble, cross-validated the dual derivations, and executed flawlessly.
+* **Level 5 (Goal-inference probe — hidden target):** Task completed in 5 steps via distance-oracle elimination, following the invalidation of a prior run due to unauthorized file inspection (detailed in §9.9).
+
+The progression demonstrates capability across tutorial, composition, reasoning, and inference tasks without expanding the underlying DSL verb set, with all runs producing fully verified `op_sequence` logs.
+
+---
+
+### 9.9 Source Inspection Limits and the Audit Protocol
+
+**System Vulnerability Analysis.** System isolation guarantees were originally restricted to the live API boundary, preventing answer exposure within environment observations. However, local tool execution permitted directory traversal, allowing read access to repository source files containing hidden specification parameters (`_spec`). In Level 5 v1, local file access resulted in an unauthorized single-step completion. This run was designated as **invalid** and retained for error analysis. Consequently, static pre-audit completions stored in repository files require retroactive validation, whereas tasks with fully visible targets (Levels 1–4, Sokoban, Eleusis) remain structurally unaffected.
+
+**Adjudication Framework.** The `scripts/audit_peek.py` utility inspects agent log files for read operations targeting answer-capable paths (`plugins/`, `samples/`, `recordings/`). Applied retroactively:
+
+* **Level 5 v2:** Evaluated as **valid**; the accessed file contained no static secret at runtime (secret was dynamically drawn).
+* **Level 4:** Evaluated as **valid with noted exposure**; although initialization parameters were visible in the source file, log inspection confirmed the agent derived and executed an independent $GF(2)$ solution set.
+
+**Protocol for Blind Task Execution.**
+
+1. Secrets are generated dynamically per process during `start()` and excluded from static storage, rendering blind tasks non-deterministic and ineligible for `--resume`.
+2. Hidden-target completions undergo automated log auditing, with flagged file access manually evaluated against the repository commit state (`git show`).
+3. Invalidated runs resulting from unauthorized inspection are formally logged and retained for structural analysis.
+4. Hardening requirements dictate future runtime generation of all environment initialization parameters to eliminate static file dependencies entirely.
+
+---
+
+## 10. The Thesis: The Translation Gap
+
+At its core, the performance gap on fluid intelligence tests like the ARC benchmark does not reflect a lack of computing power, nor an inherent superiority of biological brains. Rather, it highlights a fundamental **translation gap** between two distinct modes of processing: human evolutionary intuition and machine statistical computation. Just as a human would fail at an intelligence test designed around a machine's native capacity for high-dimensional matrix processing, AI models struggle with tests implicitly built upon human biological priors.
+
+This gap manifests across three key areas:
+
+### The Anthropocentric Benchmark
+
+Large Language Models are highly efficient statistical pattern matchers. The ARC benchmark explicitly removes the statistical and algorithmic structures AI natively relies on, replacing them with puzzles rooted in human evolutionary concepts, such as object cohesion, basic physics, and spatial geometry. Humans intuitively process these puzzles as physical objects interacting in space; AI processes them as discrete matrices of numbers. The AI is not failing to reason, but instead is reliant on explicit statistical logic for task completion.
+
+### The Simulation Bottleneck
+
+Attempting to teach AI these biological priors via 3D virtual physics engines introduces a circular limitation. Because cognitive science cannot fully map or code the actual primitives of the human-specific priors, a simulation is limited in value. Consequently, the AI learns the rules of the game engine rather than the full set that emerges from the physical world. This creates a Sim-to-Real Gap, where an intelligence trained in a simulation breaks down when exposed to unprogrammed variables.
+
+### The Divergence of Intelligence
+
+If the goal is to force AI to perfectly replicate human fluid intelligence, it likely requires physical embodiment and direct interactions with the unknowns of the physical world to acquire the same physical priors as biological brains. However, the alternative is recognizing that human and machine cognition are fundamentally divergent. The physical world is the best training model for biological organisms, but machine intelligence may ultimately solve complex problems through mathematical and statistical paradigms that human brains are simply unequipped to grasp.
 
 ---
 

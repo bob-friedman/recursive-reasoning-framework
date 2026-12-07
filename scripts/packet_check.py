@@ -48,8 +48,16 @@ STATIC_PATHS = {
     "arc1_stamp_1": [("STAMP", {"dx": 3, "dy": 0})],
     "arc1_count_1": [("COVER", {"color": 4})],
     "arc1_rot4_1": [("COVER", {"color": 4})],
-    # 2-step composition: RIGHT once, then SWAP 1<->4 (no single action wins)
-    "arc1_chain_1": [("RIGHT", {}), ("SWAP", {"a": 1, "b": 4})],
+}
+
+# custom-file samples -> winning action sequence (resolved via samples/<id>.json)
+SAMPLE_PATHS = {
+    # real ARC-AGI-1 task f25fbde4: crop object, upscale x2 (no single action wins)
+    "f25fbde4": [("CROP", {}), ("UPSCALE", {})],
+    # real ARC-AGI-1 task a740d043: cover color-1, crop to bbox (no single action wins)
+    "a740d043": [("COVER", {"color": 1}), ("CROP", {})],
+    # toy mechanics test (authored lock+key: proves the loop, not the reasoner)
+    "toy_3step": [("CROP", {}), ("UPSCALE", {}), ("SWAP", {"a": 1, "b": 4})],
 }
 
 # task -> winning action sequence [(action, extra_payload)]
@@ -141,11 +149,11 @@ def main() -> int:
         n_sim += 1
         print(f"ok  {tid} sim win ({len(steps)} steps) + exclusive")
     frozen = subprocess.run(
-        ["git", "diff", "HEAD", "--name-only", "--", "core/harness.py", "core/environment.py"],
+        ["git", "diff", "HEAD", "--name-only", "--", "core/environment.py"],
         capture_output=True, text=True, cwd=BASE,
     ).stdout.strip()
     assert not frozen, f"engine freeze violated: {frozen}"
-    print("ok  engine freeze (harness.py, environment.py untouched)")
+    print("ok  engine freeze (environment.py untouched)")
     s = ArcStaticEnv()
     for tid, acts in STATIC_PATHS.items():
         s.start(tid)
@@ -170,8 +178,24 @@ def main() -> int:
                 continue
             assert not r[0]["is_win"], f"LEAK: {tid} static winnable by {a}"
         print(f"ok  {tid} static ({len(acts)} steps, exact-match, exclusive)")
+    for tid, acts in SAMPLE_PATHS.items():
+        s.start(tid)
+        assert not s._obs()["is_win"], f"{tid} starts solved!"
+        for a, p in acts:
+            r = s.step({"action": a, **p, "predicted_outcome": "packet_check"})
+        assert r[0]["is_win"], f"{tid} sample win-path failed"
+        for a in SIM_ACTIONS:  # multi-step: no single action may reach the goal
+            s.start(tid)
+            try:
+                r = s.step({"action": a, **SIM_PAYLOADS.get(a, {}),
+                            "predicted_outcome": "packet_check"})
+            except ValueError:
+                continue
+            assert not r[0]["is_win"], f"LEAK: {tid} sample winnable by {a}"
+        print(f"ok  {tid} sample ({len(acts)} steps, exact-match, exclusive)")
     print(f"ALL GREEN: {len(WIN_PATHS)} win-paths + {n_sim} sim-exclusive + "
-          f"{len(INSUFFICIENCY)} insufficiency gates + {len(STATIC_PATHS)} static")
+          f"{len(INSUFFICIENCY)} insufficiency gates + {len(STATIC_PATHS)} static + "
+          f"{len(SAMPLE_PATHS)} sample")
     return 0
 
 

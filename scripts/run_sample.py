@@ -53,11 +53,11 @@ def main() -> int:
     # 1. validate (raises with a human message on bad format / rule contradiction)
     env = ArcStaticEnv()
     try:
-        rule, demo_ins, test_in = env._spec(task_id)
+        rule, demo_ins, test_in, expected = env._spec(task_id)
     except ValueError as e:
         print(f"Sample rejected: {e}")
         return 2
-    expected = env._rule_apply(rule, test_in)
+    expected_test = expected["test"]
     print(f"Sample {task_id}: rule={rule}, {len(demo_ins)} demos, "
           f"test {len(test_in)}x{len(test_in[0])} — validated.")
     print("--- test input ---")
@@ -88,7 +88,7 @@ def main() -> int:
         print(f"  step {i}: {p[:160]}")
     if won:
         print("--- solved grid ---")
-        final = env._rule_apply(rule, test_in)
+        final = expected_test
         print(render(final))
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")

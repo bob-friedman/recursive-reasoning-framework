@@ -1,11 +1,15 @@
 # Logs and results
 logs/*.log
 logs/*.md
+logs/*.pid
 logs/*trajectory.jsonl
 results*.json
 SUMMARY_*.md
 memory/global_memory.json
 memory/skills.json
+memory/goals.json
+memory/history/
+memory/.rrf.lock
 
 # Python environment
 venv/

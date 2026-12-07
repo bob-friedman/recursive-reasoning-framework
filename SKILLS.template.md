@@ -1,6 +1,6 @@
 # Task Solving Skill — RRF default
 # Loaded by core/harness.py for every task. Domain specifics (Eleusis phase
-# shift, ARC pair-search) live in numbered steps below, all additive.
+# shift) live in numbered steps below, all additive.
 
 ## Core Principle (unchanged)
 Do not execute an action to test a hypothesis that can be verified against history. The agent must write and execute Python code to replay hypotheses against the recorded log before interacting with the API.
@@ -24,12 +24,12 @@ The agent interacts with a local HTTP server at `{BASE_URL}`.
     - *Confirmed / Untestable from history:* Proceed to **Step 5**.
     - *Insufficient History:* If the log is empty or lacks relevant states, state this clearly before taking an exploratory action.
     - *Non-stationary (Eleusis):* If a `high` rule that held now fails, split the log at change-points and score segments separately; downgrade `high→medium→low`, keep history.
-5. **Pair-search (composition):** If no single action explains the demos, test op PAIRS in Python before acting. For each pair (a,b) in the valid actions (30×30 = 900 max, seconds locally): apply a then b to the test input in a local copy, compare to the expected/demo outputs. Act only on a pair that fits ALL demos. Never guess a second step live that you have not verified locally first.
+5. **Sequence search (composition):** If no single action explains the demos, search candidate action sequences locally in Python (BFS to depth 2-3 over the valid actions) against the demo outputs before acting. Act only on a sequence that fits ALL demos. Never guess a follow-up step live that you have not verified locally first; `RESET` to the start state after any wrong live step before trying the next candidate.
 6. **Act:** Send a POST request to execute one real action. The explicit predicted outcome must be included in the JSON payload.
 7. **Verify:** Read the new state. Compare the actual state to the prediction.
     - *Match:* Mark hypothesis verified.
     - *Miss:* Mark falsified and immediately revise. **You must explain why the prediction differed from the actual state before forming a new hypothesis.**
-8. **Update Memory:** Update the structured JSON memory file (provided in the prompt) with newly confirmed rules. Remove or downgrade falsified rules. **Strictly adhere to the `schema` field** (`high|medium|low`). Before writing, load the current file, dedupe `rules` by `rule` text keeping the higher-confidence copy, and set each `domain` to the current plugin's canonical domain (from the plugin source) — not the task id.
+8. **Update Memory:** Update the structured JSON memory file (provided in the prompt) with newly confirmed rules. Bank a rule or skill only with a cited trajectory step or backtest output as evidence; writes without evidence will be rolled back. Remove or downgrade falsified rules. **Strictly adhere to the `schema` field** (`high|medium|low`). Before writing, load the current file, dedupe `rules` by `rule` text keeping the higher-confidence copy, and set each `domain` to the current plugin's canonical domain (from the plugin source) — not the task id.
 9. **Targeted Search (terminal):** Once the model is confirmed, do NOT guess for the win condition. Write Python BFS/DFS over the valid actions using the verified predicate to find the minimal winning sequence, then execute it stepwise with predictions.
 10. **Repeat:** Continue until the API returns `done: true` or `is_win: true`. Carry confirmed general rules forward into global memory for subsequent tasks.
 
@@ -43,9 +43,10 @@ Growth without consolidation proof is a review failure, not a success. Manual cu
 ## Directives
 - Write Python scripts to check logs before taking actions.
 - Keep hypotheses narrow and testable.
-- If singles fail, pair-search locally before acting live (Step 5).
+- If singles fail, search sequences locally before acting live (Step 5).
 - Discard or downgrade falsified rules immediately.
 - Avoid calling the POST endpoint without prior log verification.
 - Trust high-confidence memory rules first; verify with minimal actions before re-deriving.
 - When outputting JSON for the `/step` API, wrap in markdown code blocks (```json ... ```) if desired; the harness will extract it.
+- Split oversized work yourself: run `python -m core.harness --env <env> --tasks <sub-task>` as a sub-run, then merge its memory back with `--bootstrap-from <run-dir>`.
 - For non-stationary logs, always test phase-inversion hypothesis before declaring environment random.
